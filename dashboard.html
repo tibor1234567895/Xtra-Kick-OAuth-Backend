@@ -1774,7 +1774,15 @@
         const engineStartsWeek = (d.counters?.week?.engineSessions) || {};
         const errorsToday = engineStartsToday.errors || 0;
         const errorsWeek = engineStartsWeek.errors || 0;
-        const hasPlaybackEvents = (engineStartsWeek.ivs || 0) + (engineStartsWeek.exo || 0) + errorsWeek > 0;
+        const errorsIvsToday = engineStartsToday.errorsIvs || 0;
+        const errorsIvsWeek = engineStartsWeek.errorsIvs || 0;
+        const errorsExoToday = engineStartsToday.errorsExo || 0;
+        const errorsExoWeek = engineStartsWeek.errorsExo || 0;
+        const startsWeek = (engineStartsWeek.ivs || 0) + (engineStartsWeek.exo || 0);
+        const showEngineErrorSplit = errorsIvsWeek > 0 || errorsExoWeek > 0;
+        const unattributedErrorsToday = Math.max(0, errorsToday - errorsIvsToday - errorsExoToday);
+        const unattributedErrorsWeek = Math.max(0, errorsWeek - errorsIvsWeek - errorsExoWeek);
+        const hasPlaybackEvents = startsWeek + errorsWeek > 0;
 
         return `
           <div>
@@ -1824,6 +1832,25 @@
                     <td class="num" style="color:${errorsToday > 0 ? 'var(--warn)' : 'var(--muted)'};">${fmt(errorsToday)}</td>
                     <td class="num" style="color:${errorsWeek > 0 ? 'var(--warn)' : 'var(--muted)'};">${fmt(errorsWeek)}</td>
                   </tr>
+                  ${showEngineErrorSplit ? `
+                    <tr>
+                      <td style="padding-left:14px;color:var(--muted);font-size:11px;">↳ Amazon IVS errors</td>
+                      <td class="num" style="color:var(--muted);font-size:11px;">${fmt(errorsIvsToday)}</td>
+                      <td class="num" style="color:var(--muted);font-size:11px;">${fmt(errorsIvsWeek)}</td>
+                    </tr>
+                    <tr>
+                      <td style="padding-left:14px;color:var(--muted);font-size:11px;">↳ Media3 / ExoPlayer errors</td>
+                      <td class="num" style="color:var(--muted);font-size:11px;">${fmt(errorsExoToday)}</td>
+                      <td class="num" style="color:var(--muted);font-size:11px;">${fmt(errorsExoWeek)}</td>
+                    </tr>
+                    ${unattributedErrorsWeek > 0 ? `
+                      <tr>
+                        <td style="padding-left:14px;color:var(--muted);font-size:11px;">↳ Unattributed (older versions)</td>
+                        <td class="num" style="color:var(--muted);font-size:11px;">${fmt(unattributedErrorsToday)}</td>
+                        <td class="num" style="color:var(--muted);font-size:11px;">${fmt(unattributedErrorsWeek)}</td>
+                      </tr>
+                    ` : ""}
+                  ` : ""}
                 </tbody>
               </table>
             ` : `<div style="color:var(--muted);font-size:12px;padding:6px 0;">No playback-start telemetry yet. Requires app 2.55.0 or newer; the engine preference above only reflects user settings.</div>`}

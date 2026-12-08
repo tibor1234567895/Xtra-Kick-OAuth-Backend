@@ -3867,6 +3867,16 @@ test("dashboard shows crash coverage gaps and playback error counts", () => {
   const playback = render.renderPlaybackDiagnostics({ counters: { today: stats, week: stats } });
   assert.match(playback, /Playback errors<\/td>\s*<td[^>]+>3<\/td>\s*<td[^>]+>3<\/td>/);
   assert.doesNotMatch(playback, /300\.0%/);
+
+  const splitStats = { engineSessions: { ivs: 10, exo: 5, errors: 5, errorsIvs: 2, errorsExo: 1 } };
+  const splitPlayback = render.renderPlaybackDiagnostics({ counters: { today: splitStats, week: splitStats } });
+  assert.match(splitPlayback, /Amazon IVS errors<\/td>\s*<td[^>]+>2<\/td>\s*<td[^>]+>2<\/td>/);
+  assert.match(splitPlayback, /Media3 \/ ExoPlayer errors<\/td>\s*<td[^>]+>1<\/td>\s*<td[^>]+>1<\/td>/);
+  assert.match(splitPlayback, /Unattributed \(older versions\)<\/td>\s*<td[^>]+>2<\/td>\s*<td[^>]+>2<\/td>/);
+
+  const exactStats = { engineSessions: { ivs: 10, exo: 5, errors: 3, errorsIvs: 2, errorsExo: 1 } };
+  const exactPlayback = render.renderPlaybackDiagnostics({ counters: { today: exactStats, week: exactStats } });
+  assert.doesNotMatch(exactPlayback, /Unattributed/);
 });
 
 test("dashboard counts HMAC rejections within 4xx and rate limits as failed requests", () => {
@@ -4984,4 +4994,78 @@ test("build crash coverage keeps the original build after upgrade and deduplicat
   assert.deepEqual(mau, wau);
   assert.deepEqual(store.computeStats(firstOfMonth).buildCrashHealth.dau["2.55.0 (b228)"], { devices: 2, crashed: 1 });
   store.close();
+});
+
+test("ping accepts engine-split playback error batches, supports legacy batches, and rejects invalid engine totals", async () => {
+  const { app, store } = appWithMetrics(async () => jsonResponse(200, {}));
+  const today = new Date().toISOString().slice(0, 10);
+  const splitBatch = { id: "c".repeat(32), date: today, count: 3, ivs: 2, exo: 1 };
+  const legacyBatch = { id: "d".repeat(32), date: today, count: 2 };
+
+  await withServer(app, async (baseUrl) => {
+    const splitRes = await httpRequest(baseUrl, "POST", "/v1/metrics/ping", { ...makePingBody(), pb: splitBatch });
+    assert.equal(splitRes.status, 204);
+    assert.equal(splitRes.headers["x-playback-errors-accepted"], splitBatch.id);
+
+    // Replaying the same batch id must deduplicate both total and per-engine error counts.
+    const replayRes = await httpRequest(baseUrl, "POST", "/v1/metrics/ping", { ...makePingBody(), pb: splitBatch });
+    assert.equal(replayRes.status, 204);
+    assert.equal(replayRes.headers["x-playback-errors-accepted"], splitBatch.id);
+
+    const legacyRes = await httpRequest(baseUrl, "POST", "/v1/metrics/ping", { ...makePingBody(), pb: legacyBatch });
+    assert.equal(legacyRes.status, 204);
+    assert.equal(legacyRes.headers["x-playback-errors-accepted"], legacyBatch.id);
+
+    const invalidRes = await httpRequest(baseUrl, "POST", "/v1/metrics/ping", {
+      ...makePingBody(),
+      pb: { id: "e".repeat(32), date: today, count: 1, ivs: 2, exo: 0 },
+    });
+    assert.equal(invalidRes.status, 400);
+    assert.equal(invalidRes.headers["x-playback-errors-accepted"], undefined);
+
+    for (const badPb of [
+      { id: "e".repeat(32), date: today, count: 1, ivs: -1, exo: 0 },
+      { id: "e".repeat(32), date: today, count: 2, ivs: 1.5, exo: 0 },
+      { id: "e".repeat(32), date: today, count: 100001, ivs: 0, exo: 100001 },
+    ]) {
+      const badRes = await httpRequest(baseUrl, "POST", "/v1/metrics/ping", { ...makePingBody(), pb: badPb });
+      assert.equal(badRes.status, 400);
+    }
+  });
+
+  const stats = store.computeStats();
+  assert.deepEqual(stats.counters.today.engineSessions, { errors: 5, errorsIvs: 2, errorsExo: 1 });
+  assert.deepEqual(stats.counters.week.engineSessions, { errors: 5, errorsIvs: 2, errorsExo: 1 });
+  store.close();
+});
+
+test("playback error engine split persists across disk reload and store rejects exceeding count", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtra-pb-split-"));
+  const dataPath = join(dir, "metrics.json");
+  const today = new Date().toISOString().slice(0, 10);
+  try {
+    const store = createMetricsStore({ salt: "pb-persist", dataPath });
+    const rejected = store.recordPing({
+      pidHash: "f".repeat(64),
+      version: "2.55.0",
+      pb: { id: "f".repeat(32), date: today, count: 2, ivs: 2, exo: 1 },
+    });
+    assert.equal(rejected.playbackErrorBatchAccepted, false);
+
+    const accepted = store.recordPing({
+      pidHash: "f".repeat(64),
+      version: "2.55.0",
+      pb: { id: "1".repeat(32), date: today, count: 4, ivs: 3, exo: 1 },
+    });
+    assert.equal(accepted.playbackErrorBatchAccepted, true);
+    store.close();
+
+    const reopened = createMetricsStore({ salt: "pb-persist", dataPath });
+    const stats = reopened.computeStats();
+    assert.deepEqual(stats.counters.today.engineSessions, { errors: 4, errorsIvs: 3, errorsExo: 1 });
+    assert.deepEqual(stats.counters.week.engineSessions, { errors: 4, errorsIvs: 3, errorsExo: 1 });
+    reopened.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

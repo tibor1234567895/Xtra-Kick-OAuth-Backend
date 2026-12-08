@@ -384,6 +384,11 @@ export function createMetricsStore(options = {}) {
 
   function recordPlaybackErrorBatch(pidHash, batch, now) {
     if (!batch || !/^[0-9a-f]{32}$/.test(batch.id) || !Number.isInteger(batch.count) || batch.count < 1 || batch.count > 100_000) return false;
+    const safeIvs = batch.ivs === undefined ? 0 : batch.ivs;
+    const safeExo = batch.exo === undefined ? 0 : batch.exo;
+    if (!Number.isInteger(safeIvs) || safeIvs < 0 || !Number.isInteger(safeExo) || safeExo < 0 || safeIvs + safeExo > batch.count) {
+      return false;
+    }
     const date = new Date(`${batch.date}T00:00:00Z`);
     if (!Number.isFinite(date.getTime()) || dayKey(date) !== batch.date || batch.date > dayKey(now)) return false;
     const cutoff = dayKey(new Date(now.getTime() - COUNTER_DAYS * 86_400_000));
@@ -396,6 +401,8 @@ export function createMetricsStore(options = {}) {
     receipts.ids[key] = true;
     receipts.count += 1;
     bumpPlain(bucket.engineSessions, "errors", batch.count);
+    if (safeIvs > 0) bumpPlain(bucket.engineSessions, "errorsIvs", safeIvs);
+    if (safeExo > 0) bumpPlain(bucket.engineSessions, "errorsExo", safeExo);
     return true;
   }
 

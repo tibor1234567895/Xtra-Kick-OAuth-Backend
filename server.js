@@ -397,6 +397,10 @@ const pingSchema = z.object({
     id: z.string().regex(/^[0-9a-f]{32}$/),
     date: z.iso.date(),
     count: z.number().int().min(1).max(100_000),
+    ivs: z.number().int().min(0).max(100_000).optional(),
+    exo: z.number().int().min(0).max(100_000).optional(),
+  }).refine((b) => (b.ivs ?? 0) + (b.exo ?? 0) <= b.count, {
+    message: "Engine error counts cannot exceed total count",
   }).optional(),
   abi: z.string().regex(/^[A-Za-z0-9._-]{1,16}$/).optional(),
   lang: z.string().regex(/^[A-Za-z]{2,3}$/).optional(),
