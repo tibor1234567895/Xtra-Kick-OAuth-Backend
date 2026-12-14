@@ -5069,3 +5069,479 @@ test("playback error engine split persists across disk reload and store rejects 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("mixed live sends retry only subscribed temporary failures across batches", async () => {
+  const tokens = [...Array.from({ length: 499 }, (_, i) => String(i)), "invalid", "busy", "left", "permanent"];
+  const attempts = [], timers = [], pruned = [];
+  const options = {
+    tokens, channelSlug: "channel", startTime: new Date().toISOString(),
+    scheduleRetry: (fn, delay) => timers.push({ fn, delay }),
+    fcmStore: {
+      getTokensForChannel: () => tokens.filter(token => token !== "left"),
+      pruneInvalidTokens: ids => pruned.push(...ids),
+    },
+    messaging: {
+      async sendEachForMulticast({ tokens }) {
+        attempts.push(tokens);
+        const codes = { busy: "server-unavailable", left: "internal-error",
+          invalid: "registration-token-not-registered", permanent: "invalid-argument" };
+        const responses = tokens.map(t => codes[t]
+          ? { success: false, error: { code: "messaging/" + codes[t] } } : { success: true });
+        const successCount = responses.filter(r => r.success).length;
+        return { responses, successCount, failureCount: responses.length - successCount };
+      },
+    },
+  };
+  await sendLivePushNotification(options);
+  assert.deepEqual(pruned, ["invalid"]);
+  assert.equal(timers[0].delay, 60000);
+  await timers.shift().fn();
+  assert.equal(timers[0].delay, 120000);
+  await timers.shift().fn();
+  assert.deepEqual(attempts.slice(2), [["busy"], ["busy"]]);
+  await sendLivePushNotification({ ...options, tokens: ["busy"] });
+  assert.equal(timers.length, 0);
+  const seenStreams = new Map([["channel", options.startTime]]);
+  await sendLivePushNotification({ ...options, seenStreams, tokens: ["1", "busy"] });
+  seenStreams.set("channel", new Date(Date.now() + 1000).toISOString());
+  await timers.shift().fn();
+  await sendLivePushNotification({ ...options, startTime: new Date(Date.now() - 21 * 60_000).toISOString(), tokens: ["1", "busy"] });
+  await timers.shift().fn();
+  assert.equal(attempts.length, 7);
+  assert.equal(timers.length, 0);
+});
+
+test("one-shot webhook/pusher outages schedule transient retries without double-counting metrics and cancel on store close", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtra-fcm-retry-"));
+  try {
+    const store = createFcmStore({ dataFile: join(dir, "fcm.json") });
+    store.subscribe({ token: "tok-1", channelIds: ["chan-1"] });
+
+    let callCount = 0;
+    const timers = [];
+    const seenStreams = new Map([["chan-1", new Date().toISOString()]]);
+    const messaging = {
+      async sendEachForMulticast({ tokens }) {
+        callCount++;
+        if (callCount === 1) {
+          return {
+            responses: tokens.map(() => ({ success: false, error: { code: "messaging/server-unavailable" } })),
+            successCount: 0,
+            failureCount: tokens.length,
+          };
+        }
+        return {
+          responses: tokens.map(() => ({ success: true })),
+          successCount: tokens.length,
+          failureCount: 0,
+        };
+      },
+    };
+
+    const result = await sendLivePushNotification({
+      messaging,
+      tokens: ["tok-1"],
+      channelId: "chan-1",
+      channelSlug: "chan-1",
+      startTime: seenStreams.get("chan-1"),
+      fcmStore: store,
+      source: "webhook",
+      candidateKeys: ["chan-1"],
+      seenStreams,
+      scheduleRetry: (fn, delay) => timers.push({ fn, delay }),
+    });
+    assert.equal(result.retryScheduled, true);
+    assert.equal(timers.length, 1);
+
+    await timers.shift().fn();
+    assert.equal(callCount, 2);
+
+    const stats = store.stats();
+    assert.equal(stats.delivery.alertsDispatched, 1);
+    assert.equal(stats.delivery.notificationsSent, 1);
+    assert.equal(stats.delivery.recentAlerts.length, 1);
+    assert.equal(stats.delivery.recentAlerts[0].successCount, 1);
+    assert.equal(stats.delivery.recentAlerts[0].failureCount, 0);
+    assert.equal(stats.delivery.multicastSuccess, 1);
+    assert.equal(stats.delivery.multicastFailure, 1);
+    assert.equal(stats.delivery.retriesScheduled, 1);
+    assert.equal(stats.delivery.retriesAttempted, 1);
+
+    // Default scheduler tracks timers, stats exposes pendingRetries, and unbound close() cancels them.
+    const defaultResult = await sendLivePushNotification({
+      messaging: {
+        async sendEachForMulticast({ tokens }) {
+          return {
+            responses: tokens.map(() => ({ success: false, error: { code: "messaging/server-unavailable" } })),
+            successCount: 0,
+            failureCount: tokens.length,
+          };
+        },
+      },
+      tokens: ["tok-1"],
+      channelId: "chan-1",
+      channelSlug: "chan-1",
+      startTime: seenStreams.get("chan-1"),
+      fcmStore: store,
+      source: "pusher",
+      candidateKeys: ["chan-1"],
+      seenStreams,
+    });
+    assert.equal(defaultResult.retryScheduled, true);
+    assert.equal(store.stats().delivery.pendingRetries, 1);
+    const { close } = store;
+    close();
+    assert.equal(store.stats().delivery.pendingRetries, 0);
+
+    // Post-close sends never schedule retries.
+    const afterClose = await sendLivePushNotification({
+      messaging: {
+        async sendEachForMulticast({ tokens }) {
+          return {
+            responses: tokens.map(() => ({ success: false, error: { code: "messaging/server-unavailable" } })),
+            successCount: 0,
+            failureCount: tokens.length,
+          };
+        },
+      },
+      tokens: ["tok-1"],
+      channelId: "chan-1",
+      channelSlug: "chan-1",
+      startTime: seenStreams.get("chan-1"),
+      fcmStore: store,
+      source: "webhook",
+      candidateKeys: ["chan-1"],
+      seenStreams,
+    });
+    assert.ok(!afterClose.retryScheduled);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("one-shot webhook retry exhaustion reopens seenStreams, supports upgraded startTime, and guards missing-startTime restarts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtra-fcm-retry-edge-"));
+  try {
+    const store = createFcmStore({ dataFile: join(dir, "fcm.json") });
+    store.subscribe({ token: "tok-1", channelIds: ["chan-a", "chan-b"] });
+
+    // 1. Outage lasting through all 3 attempts (0, 1, 2) clears seenStreams so poller/future alerts recover.
+    const timersA = [];
+    const seenStreams = new Map();
+    const failingMessaging = {
+      async sendEachForMulticast() {
+        const err = new Error("upstream unavailable");
+        err.code = "messaging/server-unavailable";
+        throw err;
+      },
+    };
+    const resA = await handleWebhookLiveEvent({
+      eventType: "livestream.status.updated",
+      payload: {
+        is_live: true,
+        started_at: new Date().toISOString(),
+        title: "Outage test",
+        broadcaster: { user_id: "chan-a", channel_slug: "chan-a" },
+      },
+      fcmStore: store,
+      messaging: failingMessaging,
+      seenStreams,
+      scheduleRetry: (fn, delay) => { timersA.push({ fn, delay }); return timersA.length; },
+    });
+    assert.equal(resA.delivery.retryScheduled, true);
+    assert.equal(seenStreams.has("chan-a"), true);
+    assert.equal(timersA.length, 1);
+    await timersA.shift().fn(); // attempt 1 fails -> schedules attempt 2
+    assert.equal(timersA.length, 1);
+    assert.equal(seenStreams.has("chan-a"), true);
+    await timersA.shift().fn(); // attempt 2 fails -> retries exhausted -> seenStreams cleared
+    assert.equal(timersA.length, 0);
+    assert.equal(seenStreams.has("chan-a"), false);
+
+    // 2. Webhook missing started_at gets upgraded to a real started_at -> pending retry STILL delivers.
+    const timersB = [];
+    let callsB = 0;
+    const recoverMessaging = {
+      async sendEachForMulticast({ tokens }) {
+        callsB++;
+        if (callsB === 1) {
+          return {
+            responses: tokens.map(() => ({ success: false, error: { code: "messaging/server-unavailable" } })),
+            successCount: 0,
+            failureCount: tokens.length,
+          };
+        }
+        return {
+          responses: tokens.map(() => ({ success: true })),
+          successCount: tokens.length,
+          failureCount: 0,
+        };
+      },
+    };
+    await handleWebhookLiveEvent({
+      eventType: "livestream.status.updated",
+      payload: {
+        is_live: true,
+        title: "No start time yet",
+        broadcaster: { user_id: "chan-b", channel_slug: "chan-b" },
+      },
+      fcmStore: store,
+      messaging: recoverMessaging,
+      seenStreams,
+      scheduleRetry: (fn, delay) => { timersB.push({ fn, delay }); return timersB.length; },
+    });
+    assert.equal(timersB.length, 1);
+    // Second webhook arrives with real started_at for the same live session.
+    const dupRes = await handleWebhookLiveEvent({
+      eventType: "livestream.status.updated",
+      payload: {
+        is_live: true,
+        started_at: new Date().toISOString(),
+        title: "No start time yet",
+        broadcaster: { user_id: "chan-b", channel_slug: "chan-b" },
+      },
+      fcmStore: store,
+      messaging: recoverMessaging,
+      seenStreams,
+      scheduleRetry: (fn, delay) => { timersB.push({ fn, delay }); return timersB.length; },
+    });
+    assert.equal(dupRes.duplicate, true);
+    await timersB.shift().fn();
+    assert.equal(callsB, 2);
+
+    // 3. Stream without startTime goes offline and restarts without startTime -> stale retry is aborted.
+    const timersC = [];
+    let callsC = 0;
+    await handleWebhookLiveEvent({
+      eventType: "livestream.status.updated",
+      payload: { is_live: false, broadcaster: { user_id: "chan-b", channel_slug: "chan-b" } },
+      fcmStore: store,
+      messaging: recoverMessaging,
+      seenStreams,
+    });
+    await handleWebhookLiveEvent({
+      eventType: "livestream.status.updated",
+      payload: { is_live: true, title: "Old stream", broadcaster: { user_id: "chan-b", channel_slug: "chan-b" } },
+      fcmStore: store,
+      messaging: {
+        async sendEachForMulticast({ tokens }) {
+          callsC++;
+          return {
+            responses: tokens.map(() => ({ success: false, error: { code: "messaging/server-unavailable" } })),
+            successCount: 0,
+            failureCount: tokens.length,
+          };
+        },
+      },
+      seenStreams,
+      scheduleRetry: (fn, delay) => { timersC.push({ fn, delay }); return timersC.length; },
+    });
+    assert.equal(timersC.length, 1);
+    // Offline + brand new live session without startTime
+    await handleWebhookLiveEvent({
+      eventType: "livestream.status.updated",
+      payload: { is_live: false, broadcaster: { user_id: "chan-b", channel_slug: "chan-b" } },
+      fcmStore: store,
+      messaging: recoverMessaging,
+      seenStreams,
+    });
+    await handleWebhookLiveEvent({
+      eventType: "livestream.status.updated",
+      payload: { is_live: true, title: "New stream", broadcaster: { user_id: "chan-b", channel_slug: "chan-b" } },
+      fcmStore: store,
+      messaging: recoverMessaging,
+      seenStreams,
+    });
+    await timersC.shift().fn();
+    assert.equal(callsC, 1);
+
+    // 4. Null-safe error handling if messaging rejects with a primitive/null error.
+    const primitiveRes = await sendLivePushNotification({
+      messaging: { async sendEachForMulticast() { throw null; } },
+      tokens: ["tok-1"],
+      channelId: "chan-b",
+      channelSlug: "chan-b",
+      fcmStore: store,
+      source: "webhook",
+    });
+    assert.equal(primitiveRes.failureCount, 1);
+    assert.ok(!primitiveRes.retryScheduled);
+
+    // 5. Mixed permanent + transient failure preserves permanent failureCount in recentAlerts after retry.
+    store.subscribe({ token: "tok-perm", channelIds: ["chan-mix"] });
+    store.subscribe({ token: "tok-temp", channelIds: ["chan-mix"] });
+    const mixTimers = [];
+    let mixCall = 0;
+    const mixSeen = new Map([["chan-mix", new Date().toISOString()]]);
+    await sendLivePushNotification({
+      messaging: {
+        async sendEachForMulticast({ tokens }) {
+          mixCall++;
+          if (mixCall === 1) {
+            return {
+              responses: tokens.map((t) =>
+                t === "tok-perm"
+                  ? { success: false, error: { code: "messaging/invalid-argument" } }
+                  : { success: false, error: { code: "messaging/server-unavailable" } }
+              ),
+              successCount: 0,
+              failureCount: tokens.length,
+            };
+          }
+          return {
+            responses: tokens.map(() => ({ success: true })),
+            successCount: tokens.length,
+            failureCount: 0,
+          };
+        },
+      },
+      tokens: ["tok-perm", "tok-temp"],
+      channelId: "chan-mix",
+      channelSlug: "chan-mix",
+      startTime: mixSeen.get("chan-mix"),
+      fcmStore: store,
+      source: "webhook",
+      candidateKeys: ["chan-mix"],
+      seenStreams: mixSeen,
+      scheduleRetry: (fn, delay) => { mixTimers.push({ fn, delay }); return mixTimers.length; },
+    });
+    assert.equal(mixTimers.length, 1);
+    await mixTimers.shift().fn();
+    const latestAlert = store.stats().delivery.recentAlerts[0];
+    assert.equal(latestAlert.slug, "chan-mix");
+    assert.equal(latestAlert.recipients, 2);
+    assert.equal(latestAlert.successCount, 1);
+    assert.equal(latestAlert.failureCount, 1);
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function retryRaceFixture(sendEachForMulticast) {
+  const timers = [];
+  const seenStreams = new Map();
+  const event = payload => handleWebhookLiveEvent({
+    eventType: "livestream.status.updated",
+    payload: { broadcaster: { user_id: 748291, channel_slug: "retry-race" }, ...payload },
+    seenStreams,
+    fcmStore: { getTokensForChannel: () => ["mock-token"] },
+    messaging: { sendEachForMulticast },
+    scheduleRetry: fn => timers.push(fn),
+  });
+  return { timers, seenStreams, event };
+}
+
+test("a missing-start delivery in flight cannot retry or clear its replacement", async () => {
+  const sent = [];
+  let rejectFirst;
+  const { event, timers, seenStreams } = retryRaceFixture(async ({ data }) => {
+    sent.push(data.title);
+    if (sent.length === 1) return new Promise((_, reject) => { rejectFirst = reject; });
+    return { successCount: 1, failureCount: 0, responses: [{ success: true }] };
+  });
+  const first = event({ is_live: true, title: "first" });
+  await event({ is_live: false });
+  const started_at = new Date().toISOString();
+  await event({ is_live: true, title: "second", started_at });
+  rejectFirst(Object.assign(new Error("offline"), { code: "messaging/server-unavailable" }));
+  await first;
+  while (timers.length) await timers.shift()();
+  assert.deepEqual(sent, ["first", "second"]);
+  assert.equal(seenStreams.get("retry-race"), started_at);
+});
+
+test("late offline observations preserve the current retry and matching offline clears it", async () => {
+  let calls = 0;
+  const { event, timers, seenStreams } = retryRaceFixture(async () => {
+    if (++calls === 1) throw Object.assign(new Error("offline"), { code: "messaging/server-unavailable" });
+    return { successCount: 1, failureCount: 0, responses: [{ success: true }] };
+  });
+  const started_at = new Date().toISOString();
+  const earlier = new Date(Date.now() - 60000).toISOString();
+  await event({ is_live: true, started_at });
+  await event({ is_live: false, started_at: earlier });
+  await event({ is_live: false, ended_at: earlier });
+  await timers.shift()();
+  assert.equal(calls, 2);
+  assert.equal(seenStreams.get("748291"), started_at);
+  await event({ is_live: false, started_at });
+  assert.equal(seenStreams.size, 0);
+});
+
+test("an older offline poll response cannot invalidate a webhook received during the poll", async () => {
+  const started_at = new Date().toISOString();
+  const { event, seenStreams } = retryRaceFixture(async () => ({
+    successCount: 1, failureCount: 0, responses: [{ success: true }],
+  }));
+  const poller = createLiveStreamPoller({
+    fcmStore: { getActiveChannels: () => ["748291"] },
+    messaging: {},
+    seenStreams,
+    config: { kickClientId: "test-client", kickClientSecret: "test-secret" },
+    fetchFn: async url => {
+      if (url.includes("/oauth/token")) return jsonResponse(200, { access_token: "mock", expires_in: 3600 });
+      await event({ is_live: true, started_at });
+      return jsonResponse(200, { data: [{
+        broadcaster_user_id: 748291, slug: "retry-race", stream: { is_live: false },
+      }] });
+    },
+  });
+  try {
+    await poller.checkLiveStreams();
+    assert.equal(seenStreams.get("748291"), started_at);
+    assert.equal(seenStreams.get("retry-race"), started_at);
+  } finally {
+    poller.close();
+  }
+});
+
+test("old offline events cannot cancel the retry of an undated replacement stream", async () => {
+  const sent = [];
+  const { event, timers } = retryRaceFixture(async ({ data }) => {
+    sent.push(data.title);
+    if (sent.length === 2) throw Object.assign(new Error("offline"), { code: "messaging/server-unavailable" });
+    return { successCount: 1, failureCount: 0, responses: [{ success: true }] };
+  });
+  const started_at = new Date(Date.now() - 120000).toISOString();
+  await event({ is_live: true, title: "old", started_at });
+  await event({ is_live: false, started_at });
+  await event({ is_live: true, title: "new" });
+  await event({ is_live: false, started_at });
+  await event({ is_live: false, ended_at: new Date(Date.now() - 60000).toISOString() });
+  await timers.shift()();
+  assert.deepEqual(sent, ["old", "new", "new"]);
+});
+
+test("replaying a past start cannot assign its timestamp to an undated replacement", async () => {
+  const sent = [];
+  const { event, seenStreams } = retryRaceFixture(async ({ data }) => {
+    sent.push(data.title);
+    return { successCount: 1, failureCount: 0, responses: [{ success: true }] };
+  });
+  const old = { is_live: true, title: "old", started_at: new Date(Date.now() - 120000).toISOString() };
+  await event(old);
+  await event({ ...old, is_live: false });
+  await event({ is_live: true, title: "new" });
+  await event(old);
+  const started_at = new Date().toISOString();
+  await event({ is_live: true, title: "new", started_at });
+  assert.equal(seenStreams.get("748291"), started_at);
+  assert.deepEqual(sent, ["old", "new"]);
+});
+
+test("a previously unseen delayed live event cannot supersede a newer retry", async () => {
+  const sent = [];
+  const { event, timers, seenStreams } = retryRaceFixture(async ({ data }) => {
+    sent.push(data.title);
+    if (sent.length === 1) throw Object.assign(new Error("offline"), { code: "messaging/server-unavailable" });
+    return { successCount: 1, failureCount: 0, responses: [{ success: true }] };
+  });
+  const started_at = new Date().toISOString();
+  await event({ is_live: true, title: "new", started_at });
+  await event({ is_live: true, title: "old", started_at: new Date(Date.now() - 120000).toISOString() });
+  await timers.shift()();
+  assert.deepEqual(sent, ["new", "new"]);
+  assert.equal(seenStreams.get("748291"), started_at);
+});

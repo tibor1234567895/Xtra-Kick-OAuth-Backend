@@ -261,6 +261,8 @@ export function createFcmStore({ dataFile, logger, maxTokens = 100000, maxChanne
     multicastSuccess: 0,
     multicastFailure: 0,
     tokensPruned: 0,
+    retriesScheduled: 0,
+    retriesAttempted: 0,
     sources: { webhook: 0, pusher: 0, poller: 0 },
     recentAlerts: [],
   };
@@ -345,7 +347,7 @@ export function createFcmStore({ dataFile, logger, maxTokens = 100000, maxChanne
 
   load();
 
-  return {
+  const store = {
     subscribe({ token, kickUserId, channelIds }) {
       const normalizedToken = String(token).trim();
       const normalizedChannels = new Set(
@@ -481,32 +483,48 @@ export function createFcmStore({ dataFile, logger, maxTokens = 100000, maxChanne
       if (!Array.isArray(invalidTokens) || invalidTokens.length === 0) return 0;
       let count = 0;
       for (const tok of invalidTokens) {
-        if (this.unsubscribe({ token: tok })) count++;
+        if (store.unsubscribe({ token: tok })) count++;
       }
       deliveryStats.tokensPruned += count;
       return count;
     },
 
-    recordDelivery({ source, channelSlug, title, recipients, successCount, failureCount }) {
+    recordDelivery({ source, channelSlug, title, recipients, successCount, failureCount, isRetry = false, alertEntry = null }) {
+      const okCount = Number(successCount) || 0;
+      const failCount = Number(failureCount) || 0;
+      deliveryStats.multicastSuccess += okCount;
+      deliveryStats.multicastFailure += failCount;
+      if (isRetry) {
+        deliveryStats.retriesAttempted++;
+        if (alertEntry) {
+          alertEntry.successCount += okCount;
+          alertEntry.failureCount = Math.max(0, alertEntry.failureCount - okCount);
+        }
+        return alertEntry;
+      }
       deliveryStats.alertsDispatched++;
       deliveryStats.notificationsSent += (Number(recipients) || 0);
-      deliveryStats.multicastSuccess += (Number(successCount) || 0);
-      deliveryStats.multicastFailure += (Number(failureCount) || 0);
       if (source && deliveryStats.sources[source] !== undefined) {
         deliveryStats.sources[source]++;
       }
-      deliveryStats.recentAlerts.unshift({
+      const entry = {
         source: source || "unknown",
         slug: channelSlug || "unknown",
         title: title || "",
         recipients: Number(recipients) || 0,
-        successCount: Number(successCount) || 0,
-        failureCount: Number(failureCount) || 0,
+        successCount: okCount,
+        failureCount: failCount,
         sentAt: new Date().toISOString(),
-      });
+      };
+      deliveryStats.recentAlerts.unshift(entry);
       if (deliveryStats.recentAlerts.length > 10) {
         deliveryStats.recentAlerts.pop();
       }
+      return entry;
+    },
+
+    recordRetryScheduled() {
+      deliveryStats.retriesScheduled++;
     },
 
     stats() {
@@ -539,8 +557,9 @@ export function createFcmStore({ dataFile, logger, maxTokens = 100000, maxChanne
         dataFileSizeKb,
         delivery: {
           ...deliveryStats,
+          pendingRetries: pendingRetryTimers.get(store)?.size ?? 0,
           sources: { ...deliveryStats.sources },
-          recentAlerts: [...deliveryStats.recentAlerts],
+          recentAlerts: deliveryStats.recentAlerts.map((item) => ({ ...item })),
         },
       };
     },
@@ -553,7 +572,15 @@ export function createFcmStore({ dataFile, logger, maxTokens = 100000, maxChanne
     flushSync: flushSave,
 
     close() {
-      const syncState = subscriptionSyncStates.get(this);
+      closedFcmStores.add(store);
+      const retryTimers = pendingRetryTimers.get(store);
+      if (retryTimers) {
+        for (const timer of retryTimers) {
+          clearTimeout(timer);
+        }
+        retryTimers.clear();
+      }
+      const syncState = subscriptionSyncStates.get(store);
       if (syncState?.timer) {
         clearTimeout(syncState.timer);
         syncState.timer = null;
@@ -561,6 +588,7 @@ export function createFcmStore({ dataFile, logger, maxTokens = 100000, maxChanne
       flushSave();
     },
   };
+  return store;
 }
 
 export function initFirebaseMessaging({ serviceAccountPath, logger } = {}) {
@@ -586,6 +614,43 @@ export function initFirebaseMessaging({ serviceAccountPath, logger } = {}) {
   }
 }
 
+function subscribedTokens(fcmStore, keys) {
+  const tokens = new Set();
+  for (const key of new Set(keys)) {
+    for (const token of fcmStore?.getTokensForChannel(key) || []) tokens.add(token);
+  }
+  return tokens;
+}
+
+const pendingRetryTimers = new WeakMap();
+const closedFcmStores = new WeakSet();
+const MAX_PENDING_RETRY_TIMERS = 500;
+
+const transientMessagingErrors = new Set([
+  "messaging/server-unavailable", "messaging/internal-error", "messaging/unknown-error",
+  "messaging/quota-exceeded", "messaging/message-rate-exceeded", "messaging/device-message-rate-exceeded",
+  "app/network-error", "app/network-timeout",
+]);
+
+function defaultScheduleRetry(fcmStore) {
+  return (fn, delay) => {
+    let timers = fcmStore ? pendingRetryTimers.get(fcmStore) : null;
+    if (fcmStore && !timers) {
+      timers = new Set();
+      pendingRetryTimers.set(fcmStore, timers);
+    }
+    if (timers && timers.size >= MAX_PENDING_RETRY_TIMERS) return null;
+    const timer = setTimeout(() => {
+      timers?.delete(timer);
+      if (fcmStore && closedFcmStores.has(fcmStore)) return;
+      fn();
+    }, delay);
+    if (typeof timer.unref === "function") timer.unref();
+    timers?.add(timer);
+    return timer;
+  };
+}
+
 export async function sendLivePushNotification({
   messaging,
   tokens,
@@ -596,9 +661,18 @@ export async function sendLivePushNotification({
   description,
   profilePicture,
   startTime,
+  seenStartTime = startTime,
   logger,
   fcmStore,
   source = "unknown",
+  candidateKeys,
+  seenStreams,
+  attempt = 0,
+  anyDelivered = false,
+  scheduledAt = Date.now(),
+  expectedSessionId,
+  alertEntry = null,
+  scheduleRetry,
 }) {
   if (!messaging || !tokens || tokens.length === 0) return { successCount: 0, failureCount: 0 };
   const cleanSlug = String(channelSlug || userId || "").trim().replace(/^\/+/, "");
@@ -619,8 +693,14 @@ export async function sendLivePushNotification({
     },
   };
 
+  const keys = candidateKeys ?? [channelId, userId, cleanSlug].filter(Boolean).map(String);
+  const sessionId = expectedSessionId !== undefined
+    ? expectedSessionId
+    : findStreamSessionId(seenStreams, keys);
+  const retry = new Set();
   const total = { successCount: 0, failureCount: 0, invalidTokens: [] };
   for (let offset = 0; offset < tokens.length; offset += 500) {
+    if (offset > 0 && sessionId != null && !isStreamSessionActive(seenStreams, keys, seenStartTime, sessionId)) break;
     const batch = tokens.slice(offset, offset + 500);
     try {
       const response = await messaging.sendEachForMulticast({ ...payload, tokens: batch });
@@ -633,6 +713,8 @@ export async function sendLivePushNotification({
             code === "messaging/registration-token-not-registered"
           ) {
             invalidTokens.push(batch[idx]);
+          } else if (transientMessagingErrors.has(code)) {
+            retry.add(batch[idx]);
           }
         }
       });
@@ -654,23 +736,89 @@ export async function sendLivePushNotification({
         "fcm_live_notification_dispatched"
       );
     } catch (err) {
+      const errCode = err?.code;
+      const errMessage = err?.message || String(err);
+      if (transientMessagingErrors.has(errCode)) batch.forEach(token => retry.add(token));
       total.failureCount += batch.length;
-      total.error = err.message;
-      logger?.error({ err: err.message, channel: cleanSlug }, "fcm_live_notification_failed");
+      total.error = errMessage;
+      logger?.error({ err: errMessage, code: errCode, channel: cleanSlug }, "fcm_live_notification_failed");
     }
   }
-  fcmStore?.recordDelivery?.({
+  const recordedEntry = fcmStore?.recordDelivery?.({
     source,
     channelSlug: cleanSlug,
     title,
     recipients: tokens.length,
     successCount: total.successCount,
     failureCount: total.failureCount,
-  });
+    isRetry: attempt > 0,
+    alertEntry,
+  }) ?? alertEntry;
+
+  const delivered = anyDelivered || total.successCount > 0;
+  // Poller full failures reopen seenStreams so the next poll retries; mixed deliveries and
+  // one-shot webhook/pusher outages keep deduplication and retry only temporary failures.
+  const isOneShotSource = source === "webhook" || source === "pusher";
+  const isClosed = Boolean(fcmStore && closedFcmStores.has(fcmStore));
+  if (retry.size && (delivered || attempt > 0 || isOneShotSource) && attempt < 2 && fcmStore?.getTokensForChannel && !isClosed) {
+    const started = Number(streamStartKey(seenStartTime || startTime));
+    const referenceStartedAt = started > 0 ? started : scheduledAt;
+    const scheduler = scheduleRetry || defaultScheduleRetry(fcmStore);
+    const scheduled = scheduler(async () => {
+      try {
+        if (fcmStore && closedFcmStores.has(fcmStore)) return;
+        if (Date.now() - referenceStartedAt > 20 * 60_000) return;
+        if (seenStreams && !isStreamSessionActive(seenStreams, keys, seenStartTime, sessionId)) return;
+        const subscribed = subscribedTokens(fcmStore, keys);
+        const pending = [...retry].filter(token => subscribed.has(token));
+        if (!pending.length) return;
+        await sendLivePushNotification({
+          messaging, tokens: pending, channelId, userId, channelSlug, title, description, profilePicture,
+          startTime, seenStartTime, logger, fcmStore, source, candidateKeys: keys, seenStreams, scheduleRetry,
+          attempt: attempt + 1, anyDelivered: delivered, scheduledAt, expectedSessionId: sessionId,
+          alertEntry: recordedEntry,
+        });
+      } catch (err) {
+        logger?.error({ code: err?.code, err: err?.message || String(err), channel: cleanSlug }, "fcm_live_retry_failed");
+      }
+    }, 60_000 * (attempt + 1));
+    if (scheduled !== null && scheduled !== undefined) {
+      total.retryScheduled = true;
+      fcmStore?.recordRetryScheduled?.();
+    }
+  }
+  if (!total.retryScheduled && isOneShotSource && attempt > 0 && !delivered && total.failureCount > 0 && seenStreams) {
+    clearFailedStream(seenStreams, keys, seenStartTime, sessionId);
+  }
   return total;
 }
 
 const recentStreamSessions = new WeakMap();
+const streamSessionIds = new WeakMap();
+let nextStreamSessionId = 1;
+
+function findStreamSessionId(seenStreams, keys) {
+  const sessions = seenStreams ? streamSessionIds.get(seenStreams) : null;
+  if (!sessions) return null;
+  for (const key of keys) {
+    if (key && sessions.has(key)) return sessions.get(key);
+  }
+  return null;
+}
+
+function isStreamSessionActive(seenStreams, keys, seenStartTime, expectedSessionId) {
+  const sessions = streamSessionIds.get(seenStreams);
+  if (expectedSessionId != null && keys.some(key => sessions?.get(key)?.sequence > expectedSessionId.sequence)) return false;
+  return keys.some((key) => {
+    if (!key || !seenStreams.has(key)) return false;
+    if (expectedSessionId != null) {
+      if (sessions?.get(key) !== expectedSessionId) return false;
+      if (!seenStartTime) return true;
+    }
+    const current = seenStreams.get(key);
+    return current === LIVE_FALLBACK_START_TIME || sameStreamStartTime(current, seenStartTime);
+  });
+}
 
 function streamStartKey(value) {
   const text = String(value).trim();
@@ -695,8 +843,11 @@ function hasSeenStream(seenStreams, keys, startTime) {
   return keys.some((key) => {
     if (!key) return false;
     const current = seenStreams.get(key);
-    if (current === LIVE_FALLBACK_START_TIME) return true;
-    return sameStreamStartTime(current, startTime) || Boolean(history?.has(`${key}\n${startKey}`));
+    if (current === LIVE_FALLBACK_START_TIME || history?.has(`${key}\n${startKey}`)) return true;
+    if (!current) return false;
+    // Poll, Pusher and webhook events may arrive out of order.
+    const currentKey = streamStartKey(current);
+    return currentKey === startKey || Number(currentKey) > Number(startKey);
   });
 }
 
@@ -708,34 +859,57 @@ function markStreamSeen(seenStreams, keys, startTime) {
     history = new Map();
     recentStreamSessions.set(seenStreams, history);
   }
+  let sessions = streamSessionIds.get(seenStreams);
+  if (!sessions) {
+    sessions = new Map();
+    streamSessionIds.set(seenStreams, sessions);
+  }
+  const existingFallbackSession = startTime
+    ? keys.map((k) => (k && seenStreams.get(k) === LIVE_FALLBACK_START_TIME ? sessions.get(k) : null)).find(Boolean)
+    : null;
+  const sessionId = existingFallbackSession || { sequence: nextStreamSessionId++, observedAt: Date.now() };
   const startKey = startTime ? streamStartKey(startTime) : null;
   for (const key of keys) {
     if (key) {
       seenStreams.set(key, effectiveStartTime);
+      sessions.set(key, sessionId);
       // Keep session reservations when a delayed offline observation clears live state.
       if (startKey) {
         history.set(`${key}\n${startKey}`, true);
       }
     }
   }
-  while (seenStreams.size > 5000) seenStreams.delete(seenStreams.keys().next().value);
+  while (seenStreams.size > 5000) {
+    const oldestKey = seenStreams.keys().next().value;
+    seenStreams.delete(oldestKey);
+    sessions.delete(oldestKey);
+  }
   while (history.size > 5000) history.delete(history.keys().next().value);
+  return sessionId;
 }
 
-function clearFailedStream(seenStreams, keys, startTime) {
+function clearFailedStream(seenStreams, keys, startTime, expectedSessionId = null) {
   const effectiveStartTime = startTime || LIVE_FALLBACK_START_TIME;
+  const sessions = seenStreams ? streamSessionIds.get(seenStreams) : null;
+  const history = seenStreams ? recentStreamSessions.get(seenStreams) : null;
   for (const key of keys) {
-    if (
-      key &&
-      (seenStreams?.get(key) === effectiveStartTime || sameStreamStartTime(seenStreams?.get(key), startTime))
-    ) {
-      seenStreams.delete(key);
+    if (!key) continue;
+    const current = seenStreams?.get(key);
+    const matches = expectedSessionId == null
+      ? current === effectiveStartTime || sameStreamStartTime(current, startTime)
+      : sessions?.get(key) === expectedSessionId;
+    if (matches) {
+      seenStreams?.delete(key);
+      sessions?.delete(key);
+      if (current && current !== LIVE_FALLBACK_START_TIME) {
+        history?.delete(`${key}\n${streamStartKey(current)}`);
+      }
     }
-    if (key && startTime) recentStreamSessions.get(seenStreams)?.delete(`${key}\n${streamStartKey(startTime)}`);
+    if (startTime) history?.delete(`${key}\n${streamStartKey(startTime)}`);
   }
 }
 
-export function createPusherRelay({ fcmStore, messaging, logger, seenStreams = new Map(), wsUrl = PUSHER_URL }) {
+export function createPusherRelay({ fcmStore, messaging, logger, seenStreams = new Map(), wsUrl = PUSHER_URL, scheduleRetry }) {
   let ws = null;
   let isClosed = false;
   let reconnectTimeout = null;
@@ -896,13 +1070,7 @@ export function createPusherRelay({ fcmStore, messaging, logger, seenStreams = n
       const candidateKeys = [channelFromPusher, channelIdFromData, userId, slug].filter(Boolean);
       const startTime = data.start_time || data.created_at || data.createdAt;
       if (hasSeenStream(seenStreams, candidateKeys, startTime)) return;
-      const tokenSet = new Set();
-      for (const key of candidateKeys) {
-        for (const tok of fcmStore.getTokensForChannel(key)) {
-          tokenSet.add(tok);
-        }
-      }
-      const tokens = Array.from(tokenSet);
+      const tokens = Array.from(subscribedTokens(fcmStore, candidateKeys));
       if (tokens.length === 0) {
         logger?.warn(
           {
@@ -917,7 +1085,7 @@ export function createPusherRelay({ fcmStore, messaging, logger, seenStreams = n
         return;
       }
 
-      markStreamSeen(seenStreams, candidateKeys, startTime);
+      const sessionId = markStreamSeen(seenStreams, candidateKeys, startTime);
       const delivery = await sendLivePushNotification({
         messaging,
         tokens,
@@ -928,12 +1096,14 @@ export function createPusherRelay({ fcmStore, messaging, logger, seenStreams = n
         description: data.description,
         profilePicture: data.profile_picture,
         startTime,
+        seenStartTime: startTime || null,
         logger,
         fcmStore,
         source: "pusher",
+        candidateKeys, seenStreams, scheduleRetry,
       });
-      if (delivery.successCount === 0 && delivery.failureCount > 0) {
-        clearFailedStream(seenStreams, candidateKeys, startTime);
+      if (delivery.successCount === 0 && delivery.failureCount > 0 && !delivery.retryScheduled) {
+        clearFailedStream(seenStreams, candidateKeys, startTime, sessionId);
       }
     } catch (e) {
       logger?.warn({ err: e.message }, "pusher_relay_event_handling_failed");
@@ -1031,6 +1201,7 @@ export function createLiveStreamPoller({
         }
       }
 
+      const firstSessionAfterPollStart = nextStreamSessionId;
       const foundChannels = [];
 
       // 1. Batch poll userIds (up to 25 per request)
@@ -1137,7 +1308,7 @@ export function createLiveStreamPoller({
           const seenKeys = [channelKey, slug, uId, ch.channel_id ? String(ch.channel_id) : null];
           if (!hasSeenStream(seenStreams, seenKeys, startTime)) {
             // Transition: stream just started (or first time seeing it)
-            markStreamSeen(seenStreams, seenKeys, startTime);
+            const sessionId = markStreamSeen(seenStreams, seenKeys, startTime);
 
             // Skip notifications on the first cycle (warm-up: seed seenStreams only)
             if (isFirstPoll) continue;
@@ -1146,13 +1317,7 @@ export function createLiveStreamPoller({
 
             // Find all tokens registered to any of the streamer's keys
             const candidateKeys = [uId, slug, resolved.channelId].filter(Boolean);
-            const tokenSet = new Set();
-            for (const key of candidateKeys) {
-              for (const tok of fcmStore.getTokensForChannel(key)) {
-                tokenSet.add(tok);
-              }
-            }
-            const tokens = Array.from(tokenSet);
+            const tokens = Array.from(subscribedTokens(fcmStore, candidateKeys));
 
             if (tokens.length > 0) {
               logger?.info(
@@ -1179,18 +1344,21 @@ export function createLiveStreamPoller({
                 logger,
                 fcmStore,
                 source: "poller",
+                candidateKeys, seenStreams,
               });
               if (delivery.successCount === 0 && delivery.failureCount > 0) {
-                clearFailedStream(seenStreams, seenKeys, startTime);
+                clearFailedStream(seenStreams, seenKeys, startTime, sessionId);
               }
             }
           }
-        } else {
-          // Stream is offline, remove from seenStreams so next stream triggers
-          seenStreams.delete(channelKey);
-          if (slug) seenStreams.delete(slug);
-          if (uId) seenStreams.delete(uId);
-          if (ch.channel_id) seenStreams.delete(String(ch.channel_id));
+        } else if (!isLive) {
+          // A webhook may have announced a new stream while the poll was in flight.
+          const sessions = streamSessionIds.get(seenStreams);
+          for (const key of [uId, slug, resolved.channelId]) {
+            if (!key || sessions?.get(key)?.sequence >= firstSessionAfterPollStart) continue;
+            seenStreams.delete(key);
+            sessions?.delete(key);
+          }
         }
       }
 
@@ -1370,6 +1538,7 @@ export async function handleWebhookLiveEvent({
   messaging,
   seenStreams,
   logger,
+  scheduleRetry,
 } = {}) {
   if (eventType !== "livestream.status.updated") {
     logger?.info({ eventType }, "kick_webhook_ignored_event_type");
@@ -1392,19 +1561,35 @@ export async function handleWebhookLiveEvent({
   const cached = (slug && channelResolutionCache.get(slug)) || (userId && channelResolutionCache.get(userId));
   const channelId = cached?.channelId || null;
 
+  const candidateKeys = [userId, slug, channelId].filter(Boolean);
+  // A replay of a previous stream must not identify or end a newer undated session.
+  const history = recentStreamSessions.get(seenStreams);
+  const knownStart = rawStartTime && streamStartKey(rawStartTime);
+  const replayedStart = knownStart && candidateKeys.some(key => history?.has(`${key}\n${knownStart}`));
   if (!isLive) {
-    if (userId) seenStreams?.delete(userId);
-    if (slug) seenStreams?.delete(slug);
-    if (channelId) seenStreams?.delete(channelId);
+    const sessions = seenStreams ? streamSessionIds.get(seenStreams) : null;
+    const endedAt = Number(streamStartKey(data.ended_at || data.end_time || ""));
+    for (const key of candidateKeys) {
+      const current = seenStreams?.get(key);
+      if (!current) continue;
+      if (current === LIVE_FALLBACK_START_TIME) {
+        const observedAt = sessions?.get(key)?.observedAt;
+        if (replayedStart || (endedAt > 0 && endedAt + 1000 < observedAt)) continue;
+      } else {
+        if (rawStartTime && !sameStreamStartTime(current, rawStartTime)) continue;
+        if (endedAt > 0 && endedAt < Number(streamStartKey(current))) continue;
+      }
+      seenStreams.delete(key);
+      sessions?.delete(key);
+    }
     logger?.info({ userId, slug, channelId }, "kick_webhook_stream_ended");
     return { ok: true, is_live: false };
   }
 
   // Stream is live: check deduplication
   const streamKey = userId || slug;
-  const candidateKeys = [userId, slug, channelId].filter(Boolean);
   if (hasSeenStream(seenStreams, candidateKeys, rawStartTime)) {
-    if (rawStartTime && candidateKeys.some((k) => seenStreams?.get(k) === LIVE_FALLBACK_START_TIME)) {
+    if (rawStartTime && !replayedStart && candidateKeys.some((k) => seenStreams?.get(k) === LIVE_FALLBACK_START_TIME)) {
       markStreamSeen(seenStreams, candidateKeys, rawStartTime);
     }
     logger?.info({ streamKey, startTime }, "kick_webhook_stream_already_seen");
@@ -1412,7 +1597,7 @@ export async function handleWebhookLiveEvent({
   }
 
   // Mark as seen immediately across all identifiers
-  markStreamSeen(seenStreams, candidateKeys, rawStartTime);
+  const sessionId = markStreamSeen(seenStreams, candidateKeys, rawStartTime);
 
   // Update resolution cache
   const resolved = {
@@ -1425,13 +1610,7 @@ export async function handleWebhookLiveEvent({
   if (userId) cacheChannel(userId, resolved);
 
   // Find subscribers for candidate keys
-  const tokenSet = new Set();
-  for (const key of candidateKeys) {
-    for (const tok of fcmStore?.getTokensForChannel(key) || []) {
-      tokenSet.add(tok);
-    }
-  }
-  const tokens = Array.from(tokenSet);
+  const tokens = Array.from(subscribedTokens(fcmStore, candidateKeys));
 
   if (tokens.length === 0) {
     logger?.info({ userId, slug, candidateKeys }, "kick_webhook_no_subscribers_found");
@@ -1453,12 +1632,14 @@ export async function handleWebhookLiveEvent({
     description: "",
     profilePicture,
     startTime,
+    seenStartTime: rawStartTime,
     logger,
     fcmStore,
     source: "webhook",
+    candidateKeys, seenStreams, scheduleRetry,
   });
-  if (delivery.successCount === 0 && delivery.failureCount > 0) {
-    clearFailedStream(seenStreams, candidateKeys, rawStartTime);
+  if (delivery.successCount === 0 && delivery.failureCount > 0 && !delivery.retryScheduled) {
+    clearFailedStream(seenStreams, candidateKeys, rawStartTime, sessionId);
   }
 
   return {
