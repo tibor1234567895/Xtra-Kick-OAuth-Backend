@@ -1,3 +1,5 @@
+import http2 from "node:http2";
+
 export const UUID_V7_REGEX =
   /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
@@ -138,8 +140,272 @@ async function cancelBody(res) {
   } catch {}
 }
 
+const DEFAULT_MAX_H2_RESPONSE_BYTES = 262_144;
+
+/**
+ * Minimal fetch-compatible HTTP/2 transport using Node's built-in `node:http2`.
+ * Kick/Cloudflare blocks HTTP/1.1 requests carrying a browser User-Agent (Node's
+ * default undici fetch uses HTTP/1.1), while genuine ALPN `h2` succeeds.
+ */
+export function createHttp2Fetch({
+  maxResponseBytes = DEFAULT_MAX_H2_RESPONSE_BYTES,
+  connectOptions = {},
+} = {}) {
+  const sessions = new Map(); // origin -> ClientHttp2Session
+
+  function evictSession(origin, session) {
+    if (sessions.get(origin) === session) {
+      sessions.delete(origin);
+    }
+  }
+
+  function getSession(origin) {
+    const existing = sessions.get(origin);
+    if (existing && !existing.closed && !existing.destroyed) {
+      return existing;
+    }
+    const session = http2.connect(origin, connectOptions);
+    session.unref();
+    session.on("error", () => evictSession(origin, session));
+    session.on("goaway", () => evictSession(origin, session));
+    session.on("close", () => evictSession(origin, session));
+    sessions.set(origin, session);
+    return session;
+  }
+
+  function openRequest(origin, reqHeaders) {
+    let session = getSession(origin);
+    try {
+      return session.request(reqHeaders);
+    } catch {
+      evictSession(origin, session);
+      try { session.destroy(); } catch {}
+      session = getSession(origin);
+      return session.request(reqHeaders);
+    }
+  }
+
+  function fetchH2(url, options = {}) {
+    const parsed = new URL(url);
+    const origin = parsed.origin;
+    const method = (options.method || "GET").toUpperCase();
+    const signal = options.signal;
+    const bodyBuf =
+      options.body == null
+        ? null
+        : Buffer.isBuffer(options.body)
+          ? options.body
+          : Buffer.from(String(options.body), "utf8");
+
+    if (signal?.aborted) {
+      return Promise.reject(
+        signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" })
+      );
+    }
+
+    const reqHeaders = {
+      ":method": method,
+      ":path": `${parsed.pathname}${parsed.search}`,
+    };
+    if (options.headers) {
+      for (const [k, v] of Object.entries(options.headers)) {
+        if (v === undefined || v === null) continue;
+        const lower = k.toLowerCase();
+        if (lower === "host" || lower === "connection") continue;
+        reqHeaders[lower] = v;
+      }
+    }
+    if (bodyBuf !== null) {
+      reqHeaders["content-length"] = bodyBuf.byteLength;
+    }
+
+    return new Promise((resolve, reject) => {
+      let req;
+      try {
+        req = openRequest(origin, reqHeaders);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+
+      let settled = false;
+      let bodySettled = false;
+      let bodyResolved = false;
+      let bodyError = null;
+      const chunks = [];
+      let totalBytes = 0;
+      let bodyWaiters = null;
+
+      function abortReason() {
+        return (
+          signal?.reason ??
+          Object.assign(new Error("The operation was aborted"), { name: "AbortError" })
+        );
+      }
+
+      function cleanupAbort() {
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      }
+
+      function finishBodyError(err) {
+        if (bodySettled) return;
+        bodySettled = true;
+        bodyError = err;
+        chunks.length = 0;
+        cleanupAbort();
+        if (bodyWaiters) {
+          const { rejectBody } = bodyWaiters;
+          bodyWaiters = null;
+          rejectBody(err);
+        }
+      }
+
+      function finishBodySuccess() {
+        if (bodySettled) return;
+        bodySettled = true;
+        bodyResolved = true;
+        cleanupAbort();
+        if (bodyWaiters) {
+          const { resolveBody } = bodyWaiters;
+          bodyWaiters = null;
+          resolveBody(Buffer.concat(chunks, totalBytes).toString("utf8"));
+        }
+      }
+
+      function onAbort() {
+        const err = abortReason();
+        try {
+          req.close(http2.constants.NGHTTP2_CANCEL);
+        } catch {
+          try { req.destroy(); } catch {}
+        }
+        if (!settled) {
+          settled = true;
+          cleanupAbort();
+          reject(err);
+        } else {
+          finishBodyError(err);
+        }
+      }
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      req.on("data", (chunk) => {
+        if (bodySettled) return;
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxResponseBytes) {
+          const err = Object.assign(new Error("response_too_large"), { code: "response_too_large" });
+          try { req.close(http2.constants.NGHTTP2_CANCEL); } catch {}
+          finishBodyError(err);
+          return;
+        }
+        chunks.push(chunk);
+      });
+
+      req.on("end", finishBodySuccess);
+
+      req.on("error", (err) => {
+        if (!settled) {
+          settled = true;
+          cleanupAbort();
+          reject(err);
+        } else {
+          finishBodyError(err);
+        }
+      });
+
+      req.on("close", () => {
+        cleanupAbort();
+        if (!settled) {
+          settled = true;
+          reject(new Error(`HTTP/2 stream closed before response (rstCode=${req.rstCode})`));
+        } else if (!bodySettled) {
+          finishBodyError(new Error(`HTTP/2 stream closed prematurely (rstCode=${req.rstCode})`));
+        }
+      });
+
+      req.on("response", (resHeaders) => {
+        if (settled) return;
+        settled = true;
+        const status = Number(resHeaders[":status"] || 0);
+        const setCookieRaw = resHeaders["set-cookie"];
+        const setCookies = Array.isArray(setCookieRaw)
+          ? setCookieRaw.map(String)
+          : setCookieRaw != null
+            ? [String(setCookieRaw)]
+            : [];
+
+        const readText = () => {
+          if (bodyResolved) {
+            return Promise.resolve(Buffer.concat(chunks, totalBytes).toString("utf8"));
+          }
+          if (bodySettled) {
+            return Promise.reject(bodyError);
+          }
+          return new Promise((resolveBody, rejectBody) => {
+            bodyWaiters = { resolveBody, rejectBody };
+          });
+        };
+
+        resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          headers: {
+            get(name) {
+              const val = resHeaders[String(name).toLowerCase()];
+              if (val === undefined) return null;
+              return Array.isArray(val) ? val.join(", ") : String(val);
+            },
+            getSetCookie() {
+              return setCookies;
+            },
+          },
+          body: {
+            async cancel() {
+              if (!bodySettled) {
+                bodySettled = true;
+                bodyError = new Error("response_cancelled");
+                chunks.length = 0;
+                cleanupAbort();
+                try {
+                  req.close(http2.constants.NGHTTP2_CANCEL);
+                } catch {}
+              }
+            },
+          },
+          text: readText,
+          async json() {
+            return JSON.parse(await readText());
+          },
+        });
+      });
+
+      if (bodyBuf !== null) {
+        req.end(bodyBuf);
+      } else {
+        req.end();
+      }
+    });
+  }
+
+  fetchH2.close = () => {
+    for (const session of sessions.values()) {
+      try {
+        session.destroy();
+      } catch {}
+    }
+    sessions.clear();
+  };
+
+  return fetchH2;
+}
+
 export function createSubVodMintClient({
-  fetchFn = globalThis.fetch,
+  fetchFn = null,
   logger,
   nowFn = Date.now,
   cookieWarmCooldownMs = 30_000,
@@ -149,6 +415,8 @@ export function createSubVodMintClient({
   breakerBaseMs = 60_000,
   breakerMaxMs = 15 * 60_000,
 } = {}) {
+  const ownHttp2Fetch = fetchFn ? null : createHttp2Fetch();
+  const transport = fetchFn || ownHttp2Fetch;
   const cookies = new Map();
   let warmPromise = null;
   let lastWarmAttemptMs = 0;
@@ -250,7 +518,7 @@ export function createSubVodMintClient({
     lastWarmAttemptMs = now;
     warmPromise = (async () => {
       try {
-        const res = await fetchFn(KICK_HOME_URL, {
+        const res = await transport(KICK_HOME_URL, {
           method: "GET",
           redirect: "follow",
           headers: {
@@ -294,7 +562,7 @@ export function createSubVodMintClient({
     if (cookieHeader) {
       headers.Cookie = cookieHeader;
     }
-    return fetchFn(`https://web.kick.com/api/v1/channels/${encodeURIComponent(slug)}/livestream`, {
+    return transport(`https://web.kick.com/api/v1/channels/${encodeURIComponent(slug)}/livestream`, {
       method: "GET",
       headers,
       signal: AbortSignal.timeout(resolveTimeoutMs),
@@ -380,7 +648,7 @@ export function createSubVodMintClient({
     if (cookieHeader) {
       headers.Cookie = cookieHeader;
     }
-    return fetchFn(`https://web.kick.com/api/v1/stream/${encodeURIComponent(ulid)}/playback`, {
+    return transport(`https://web.kick.com/api/v1/stream/${encodeURIComponent(ulid)}/playback`, {
       method: "POST",
       headers,
       body: PLAYBACK_BODY,
@@ -463,11 +731,16 @@ export function createSubVodMintClient({
     };
   }
 
+  function close() {
+    ownHttp2Fetch?.close();
+  }
+
   return {
     resolveLiveUlid,
     mintPlayback,
     warmCookies,
     isOutboundPaused,
     getOutboundStatus,
+    close,
   };
 }

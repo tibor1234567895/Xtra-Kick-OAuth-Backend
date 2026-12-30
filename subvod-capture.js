@@ -622,6 +622,7 @@ export function createSubVodCapture({
     pendingUlids.clear();
     trustedInFlightSlugs.clear();
     clientInFlightSlugs.clear();
+    mintClient?.close?.();
     return Promise.resolve(store?.close?.()).catch(() => {});
   }
 

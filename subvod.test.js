@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import http2 from "node:http2";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import { createMetricsStore } from "./metrics.js";
 import { createFcmStore, createLiveStreamPoller, handleWebhookLiveEvent } from "./fcm.js";
 import {
   computeVodExpirySec,
+  createHttp2Fetch,
   createSubVodMintClient,
   deriveMasterUrl,
   normalizeSlug,
@@ -1217,4 +1219,106 @@ test("subvod-mint: stale pre-open 403 completing during half_open does not re-op
   await stalePromise;
   assert.equal(client.getOutboundStatus().breakerState, "half_open");
   assert.equal(client.getOutboundStatus().consecutiveFailures, 0);
+});
+
+test("subvod-mint: createHttp2Fetch handles GET/POST JSON, Set-Cookie, cancel, size cap, and AbortSignal timeout", async () => {
+  const server = http2.createServer();
+  server.on("stream", (stream, headers) => {
+    const method = headers[":method"];
+    const path = headers[":path"];
+
+    if (method === "GET" && path === "/cookies") {
+      stream.respond({
+        ":status": 200,
+        "content-type": "application/json",
+        "set-cookie": [
+          "__cf_bm=tok1; Path=/; Max-Age=1800",
+          "_cfuvid=tok2; Path=/; Max-Age=1800",
+        ],
+      });
+      stream.end(JSON.stringify({ ok: true, ua: headers["user-agent"] }));
+      return;
+    }
+
+    if (method === "POST" && path === "/echo") {
+      const bodyChunks = [];
+      stream.on("data", (c) => bodyChunks.push(c));
+      stream.on("end", () => {
+        stream.respond({ ":status": 200, "content-type": "application/json" });
+        stream.end(
+          JSON.stringify({
+            received: JSON.parse(Buffer.concat(bodyChunks).toString("utf8")),
+            origin: headers.origin,
+          })
+        );
+      });
+      return;
+    }
+
+    if (method === "GET" && path === "/oversized") {
+      stream.respond({ ":status": 200, "content-type": "text/plain" });
+      stream.end("x".repeat(4096));
+      return;
+    }
+
+    if (method === "GET" && path === "/slow") {
+      const timer = setTimeout(() => {
+        if (!stream.closed && !stream.destroyed) {
+          stream.respond({ ":status": 200 });
+          stream.end("late");
+        }
+      }, 5_000);
+      timer.unref();
+      stream.on("close", () => clearTimeout(timer));
+      return;
+    }
+
+    stream.respond({ ":status": 404 });
+    stream.end("not found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const fetchH2 = createHttp2Fetch({ maxResponseBytes: 1024 });
+
+  try {
+    const getRes = await fetchH2(`${base}/cookies`, {
+      method: "GET",
+      headers: { "User-Agent": "TestUA/1.0", Accept: "application/json" },
+    });
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.ok, true);
+    assert.equal(getRes.headers.getSetCookie().length, 2);
+    const parsedCookies = parseSetCookies(getRes, Date.now());
+    assert.equal(parsedCookies.__cf_bm?.value, "tok1");
+    assert.equal(parsedCookies._cfuvid?.value, "tok2");
+    assert.deepEqual(await getRes.json(), { ok: true, ua: "TestUA/1.0" });
+
+    const postRes = await fetchH2(`${base}/echo`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://kick.com" },
+      body: JSON.stringify({ hello: "world" }),
+    });
+    assert.equal(postRes.status, 200);
+    assert.deepEqual(await postRes.json(), {
+      received: { hello: "world" },
+      origin: "https://kick.com",
+    });
+
+    const cancelRes = await fetchH2(`${base}/oversized`, { method: "GET" });
+    assert.equal(cancelRes.status, 200);
+    await cancelRes.body.cancel();
+
+    const oversizedRes = await fetchH2(`${base}/oversized`, { method: "GET" });
+    await assert.rejects(() => oversizedRes.text(), (err) => err?.code === "response_too_large");
+
+    await assert.rejects(
+      () => fetchH2(`${base}/slow`, { method: "GET", signal: AbortSignal.timeout(40) }),
+      (err) => err?.name === "TimeoutError"
+    );
+  } finally {
+    fetchH2.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

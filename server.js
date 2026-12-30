@@ -394,7 +394,7 @@ export function createApp(config, deps = {}) {
     logger: config.logger,
   });
   const subvodMint = deps.subvodMint || createSubVodMintClient({
-    fetchFn: upstreamFetch,
+    fetchFn: deps.fetch || null,
     logger: config.logger,
   });
   const subvodFallback = deps.subvodFallback !== undefined
