@@ -2132,6 +2132,17 @@ test("getKickPublicKey fetches and caches public key", async () => {
   assert.equal(key2, key1);
   assert.equal(fetchCount, 1);
 
+  // Stale fallback when TTL expires and refresh fails transiently, with retry cooldown and grace cap
+  const afterTtl = Date.now() + 25 * 60 * 60 * 1000;
+  let failedAttempts = 0;
+  const failingFetch = async () => { failedAttempts++; throw new Error("aborted"); };
+  assert.equal(await getKickPublicKey({ fetchFn: failingFetch, now: afterTtl }), key1);
+  assert.equal(await getKickPublicKey({ fetchFn: failingFetch, now: afterTtl + 10_000 }), key1);
+  assert.equal(failedAttempts, 1);
+  assert.equal(await getKickPublicKey({ fetchFn: failingFetch, now: afterTtl + 65_000 }), key1);
+  assert.equal(failedAttempts, 2);
+  assert.equal(await getKickPublicKey({ fetchFn: failingFetch, now: Date.now() + 9 * 24 * 60 * 60 * 1000 }), null);
+
   clearKickPublicKeyCache();
 });
 
@@ -3978,11 +3989,13 @@ test("POST /v1/kick/oauth/refresh happy path returns tokens and records account 
   }
 });
 
-test("POST /v1/kick/oauth/revoke validates input, forwards tokenTypeHint, and handles errors", async () => {
+test("POST /v1/kick/oauth/revoke validates input, forwards tokenTypeHint with Basic auth, and handles errors", async () => {
   let upstreamBody;
+  let upstreamHeaders;
   let shouldFail = false;
   const app = appWithFetch(async (_url, options) => {
     upstreamBody = options.body;
+    upstreamHeaders = options.headers;
     if (shouldFail) {
       return jsonResponse(503, { error: "server_error" });
     }
@@ -4008,8 +4021,12 @@ test("POST /v1/kick/oauth/revoke validates input, forwards tokenTypeHint, and ha
     assert.deepEqual(ok.body, { revoked: true });
     assert.equal(upstreamBody.get("token"), "tok-to-revoke");
     assert.equal(upstreamBody.get("token_type_hint"), "refresh_token");
-    assert.equal(upstreamBody.get("client_id"), "client-id");
-    assert.equal(upstreamBody.get("client_secret"), "client-secret");
+    assert.equal(upstreamBody.get("client_id"), null);
+    assert.equal(upstreamBody.get("client_secret"), null);
+    assert.equal(
+      upstreamHeaders.Authorization,
+      `Basic ${Buffer.from("client-id:client-secret", "utf8").toString("base64")}`
+    );
 
     shouldFail = true;
     const failed = await httpRequest(baseUrl, "POST", "/v1/kick/oauth/revoke", {
@@ -4017,6 +4034,27 @@ test("POST /v1/kick/oauth/revoke validates input, forwards tokenTypeHint, and ha
     });
     assert.equal(failed.status, 502);
     assert.equal(failed.body.code, "upstream_unavailable");
+  });
+
+  // RFC 6749 §2.3.1 encoding of special characters (space -> '+', !'()* percent-encoded)
+  let specialAuthHeader;
+  const specialApp = appWithFetch(
+    async (_url, options) => {
+      specialAuthHeader = options.headers.Authorization;
+      return jsonResponse(200, {});
+    },
+    {
+      KICK_CLIENT_ID: "id with space!",
+      KICK_CLIENT_SECRET: "sec'()*",
+    }
+  );
+  await withServer(specialApp, async (baseUrl) => {
+    const res = await httpRequest(baseUrl, "POST", "/v1/kick/oauth/revoke", { token: "tok-special" });
+    assert.equal(res.status, 200);
+    assert.equal(
+      specialAuthHeader,
+      `Basic ${Buffer.from("id+with+space%21:sec%27%28%29%2A", "utf8").toString("base64")}`
+    );
   });
 });
 

@@ -193,7 +193,7 @@ export async function resolveKickChannel(slugOrId, { fetchFn = globalThis.fetch,
   if (isNegativelyCachedChannel(key)) {
     return null;
   }
-  if (!/^[a-z0-9_-]{1,100}$/i.test(key)) {
+  if (!/^[a-z0-9_.-]{1,100}$/i.test(key) || key === "." || key === ".." || key.includes("..")) {
     cacheNegativeChannel(key);
     return null;
   }
@@ -275,6 +275,17 @@ export function createFcmStore({ dataFile, logger, maxTokens = 100000, maxChanne
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
           if (item && typeof item.token === "string") {
+            const existing = tokens.get(item.token);
+            if (!existing && tokens.size >= maxTokens) break;
+            if (existing) {
+              for (const ch of existing.channelIds) {
+                const set = channelIndex.get(ch);
+                if (set) {
+                  set.delete(item.token);
+                  if (set.size === 0) channelIndex.delete(ch);
+                }
+              }
+            }
             const normalizedIds = Array.isArray(item.channelIds)
               ? Array.from(new Set(item.channelIds.map((id) => String(id).trim().toLowerCase()).filter(Boolean)))
                   .slice(0, maxChannelsPerToken)
@@ -285,6 +296,7 @@ export function createFcmStore({ dataFile, logger, maxTokens = 100000, maxChanne
               channelIds: channelSet,
               updatedAt: item.updatedAt || Date.now(),
               lastActiveAt: item.lastActiveAt || Date.now(),
+              revision: ++nextRevision,
             });
             for (const ch of channelSet) {
               if (!channelIndex.has(ch)) channelIndex.set(ch, new Set());
@@ -928,7 +940,10 @@ export function createPusherRelay({ fcmStore, messaging, logger, seenStreams = n
           if (!pongTimeout) {
             pongTimeout = setTimeout(() => {
               logger?.warn("pusher_relay_pong_timeout_reconnecting");
-              if (ws) ws.close();
+              if (ws) {
+                if (typeof ws.terminate === "function") ws.terminate();
+                else ws.close();
+              }
             }, 30000);
             if (typeof pongTimeout.unref === "function") pongTimeout.unref();
           }
@@ -1150,6 +1165,7 @@ export function createLiveStreamPoller({
   slugPollConcurrency = 5,
   logger,
   seenStreams = new Map(),
+  onLiveStream,
 } = {}) {
   let isClosed = false;
   let timer = null;
@@ -1310,6 +1326,17 @@ export function createLiveStreamPoller({
             // Transition: stream just started (or first time seeing it)
             const sessionId = markStreamSeen(seenStreams, seenKeys, startTime);
 
+            try {
+              onLiveStream?.({
+                slug,
+                channelId: resolved.channelId,
+                userId: uId,
+                source: "poller",
+              });
+            } catch (err) {
+              logger?.warn({ err: err?.message, slug }, "subvod_poller_hook_error");
+            }
+
             // Skip notifications on the first cycle (warm-up: seed seenStreams only)
             if (isFirstPoll) continue;
 
@@ -1434,10 +1461,16 @@ export async function getKickPublicKey({
   kickApiBaseUrl = "https://api.kick.com",
   logger,
   ttlMs = 24 * 60 * 60 * 1000,
+  staleGraceMs = 7 * 24 * 60 * 60 * 1000,
+  staleRetryCooldownMs = 60 * 1000,
   forceRefresh = false,
   minRefreshIntervalMs = 5 * 60 * 1000,
+  forceFailureCooldownMs = 15 * 1000,
   now = Date.now(),
 } = {}) {
+  const withinStaleGrace = () => Boolean(
+    cachedKickPublicKey && now <= cachedKickPublicKey.expiresAt + staleGraceMs
+  );
   if (cachedKickPublicKey) {
     if (!forceRefresh && cachedKickPublicKey.expiresAt > now) {
       return cachedKickPublicKey.key;
@@ -1445,13 +1478,26 @@ export async function getKickPublicKey({
     if (forceRefresh && now - cachedKickPublicKey.lastRefreshAt < minRefreshIntervalMs) {
       return cachedKickPublicKey.key;
     }
+    if (forceRefresh && cachedKickPublicKey.forceRetryAfter && now < cachedKickPublicKey.forceRetryAfter) {
+      return cachedKickPublicKey.key;
+    }
+    if (!forceRefresh && cachedKickPublicKey.retryAfter && now < cachedKickPublicKey.retryAfter &&
+        withinStaleGrace()) {
+      return cachedKickPublicKey.key;
+    }
   }
   if (kickPublicKeyPromise) {
     return kickPublicKeyPromise;
   }
-  if (cachedKickPublicKey && forceRefresh) {
-    cachedKickPublicKey.lastRefreshAt = now;
-  }
+  const fallbackKey = () => {
+    if (!withinStaleGrace()) return null;
+    if (forceRefresh) {
+      cachedKickPublicKey.forceRetryAfter = now + forceFailureCooldownMs;
+    } else {
+      cachedKickPublicKey.retryAfter = now + staleRetryCooldownMs;
+    }
+    return cachedKickPublicKey.key;
+  };
   kickPublicKeyPromise = (async () => {
     try {
       const res = await fetchJsonWithTimeout(fetchFn, `${kickApiBaseUrl}/public/v1/public-key`, {
@@ -1459,7 +1505,7 @@ export async function getKickPublicKey({
       }, 5000);
       if (!res.ok) {
         logger?.warn({ status: res.status }, "kick_public_key_fetch_failed");
-        return cachedKickPublicKey?.expiresAt > now ? cachedKickPublicKey.key : null;
+        return fallbackKey();
       }
       const data = res.body?.data;
       const key = data?.public_key;
@@ -1469,15 +1515,17 @@ export async function getKickPublicKey({
           fetchedAt: now,
           lastRefreshAt: now,
           expiresAt: now + ttlMs,
+          retryAfter: 0,
+          forceRetryAfter: 0,
         };
         logger?.info("kick_public_key_cached");
         return key;
       }
       logger?.warn({ body: res.body }, "kick_public_key_invalid_format");
-      return cachedKickPublicKey?.expiresAt > now ? cachedKickPublicKey.key : null;
+      return fallbackKey();
     } catch (err) {
       logger?.warn({ err: err.message }, "kick_public_key_request_error");
-      return cachedKickPublicKey?.expiresAt > now ? cachedKickPublicKey.key : null;
+      return fallbackKey();
     } finally {
       kickPublicKeyPromise = null;
     }
@@ -1539,6 +1587,7 @@ export async function handleWebhookLiveEvent({
   seenStreams,
   logger,
   scheduleRetry,
+  onLiveStream,
 } = {}) {
   if (eventType !== "livestream.status.updated") {
     logger?.info({ eventType }, "kick_webhook_ignored_event_type");
@@ -1592,12 +1641,33 @@ export async function handleWebhookLiveEvent({
     if (rawStartTime && !replayedStart && candidateKeys.some((k) => seenStreams?.get(k) === LIVE_FALLBACK_START_TIME)) {
       markStreamSeen(seenStreams, candidateKeys, rawStartTime);
     }
+    try {
+      onLiveStream?.({
+        slug,
+        channelId,
+        userId,
+        source: "webhook",
+      });
+    } catch (err) {
+      logger?.warn({ err: err?.message, slug }, "subvod_webhook_hook_error");
+    }
     logger?.info({ streamKey, startTime }, "kick_webhook_stream_already_seen");
     return { ok: true, duplicate: true };
   }
 
   // Mark as seen immediately across all identifiers
   const sessionId = markStreamSeen(seenStreams, candidateKeys, rawStartTime);
+
+  try {
+    onLiveStream?.({
+      slug,
+      channelId,
+      userId,
+      source: "webhook",
+    });
+  } catch (err) {
+    logger?.warn({ err: err?.message, slug }, "subvod_webhook_hook_error");
+  }
 
   // Update resolution cache
   const resolved = {
@@ -1668,7 +1738,7 @@ export async function syncKickEventSubscriptions({
   clientSecret = process.env.KICK_CLIENT_SECRET,
   kickApiBaseUrl = "https://api.kick.com",
   logger,
-  throttleMs = 50,
+  throttleMs = 250,
   retryDelayMs = 1000,
 } = {}) {
   if (!fcmStore || !clientId || !clientSecret) return { synced: 0, added: 0 };

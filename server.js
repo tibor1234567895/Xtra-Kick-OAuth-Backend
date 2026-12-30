@@ -6,6 +6,7 @@ import pino from "pino";
 import pinoHttp from "pino-http";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import geoip from "geoip-country";
@@ -34,6 +35,10 @@ import {
   scheduleKickSubscriptionSync,
   verifyKickWebhookSignature,
 } from "./fcm.js";
+import { SLUG_REGEX, UUID_V7_REGEX, createSubVodMintClient } from "./subvod-mint.js";
+import { createSubVodStore } from "./subvod-store.js";
+import { createSubVodFallback } from "./subvod-fallback.js";
+import { createSubVodCapture } from "./subvod-capture.js";
 
 const KICK_TOKEN_URL = "https://id.kick.com/oauth/token";
 const KICK_REVOKE_URL = "https://id.kick.com/oauth/revoke";
@@ -62,6 +67,127 @@ export const redactPaths = [
   "client_secret",
   "clientSecret",
 ];
+
+function parseBoundedInt(raw, name, defaultVal, min, max) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return defaultVal;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  return parsed;
+}
+
+function isBlockedIpv4(ip) {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true; // unspecified, RFC1918, loopback, multicast/reserved
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking RFC2544
+  return false;
+}
+
+function isBlockedFallbackHost(hostname) {
+  const host = String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+    return true;
+  }
+  const ipVersion = isIP(host);
+  if (ipVersion === 4) {
+    return isBlockedIpv4(host);
+  }
+  if (ipVersion === 6) {
+    if (host === "::" || host === "::1") return true;
+    // IPv4-mapped IPv6 (both dotted ::ffff:127.0.0.1 and hex-normalized ::ffff:7f00:1)
+    if (host.startsWith("::ffff:")) {
+      const rest = host.slice(7);
+      if (isIP(rest) === 4) return isBlockedIpv4(rest);
+      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
+      if (hexPair) {
+        const hi = Number.parseInt(hexPair[1], 16);
+        const lo = Number.parseInt(hexPair[2], 16);
+        const mapped = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return isBlockedIpv4(mapped);
+      }
+      return true;
+    }
+    // Deprecated IPv4-compatible IPv6 ::/96 (::127.0.0.1, ::7f00:1, or ::100)
+    if (/^::(?:\d+\.\d+\.\d+\.\d+|[0-9a-f]{1,4}(?::[0-9a-f]{1,4})?)$/i.test(host)) {
+      return true;
+    }
+    // NAT64 well-known 64:ff9b::/96 & local-use 64:ff9b:1::/48, discard 100::/64
+    if (/^64:ff9b(?::1)?:/i.test(host) || /^100::/i.test(host)) {
+      return true;
+    }
+    // Unique local fc00::/7, link-local fe80::/10, multicast ff00::/8
+    if (/^f[cd][0-9a-f]{0,2}:/i.test(host) || /^fe[89ab][0-9a-f]?:/i.test(host) || /^ff[0-9a-f]{0,2}:/i.test(host)) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function loadSubVodConfig(env) {
+  const captureEnabled = String(env.SUBVOD_CAPTURE_ENABLED || "false").trim().toLowerCase() === "true";
+  const dataDir = String(env.SUBVOD_DATA_DIR || "./data/subvod").trim() || "./data/subvod";
+  const fallbackUrlRaw = String(env.SUBVOD_FALLBACK_URL || "").trim();
+  let fallbackUrl = "";
+  if (fallbackUrlRaw) {
+    let parsed;
+    try {
+      parsed = new URL(fallbackUrlRaw);
+    } catch {
+      throw new Error("SUBVOD_FALLBACK_URL must be a valid https:// URL without credentials");
+    }
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.search !== "" ||
+      parsed.hash !== "" ||
+      fallbackUrlRaw.includes("?") ||
+      fallbackUrlRaw.includes("#") ||
+      isBlockedFallbackHost(parsed.hostname)
+    ) {
+      throw new Error("SUBVOD_FALLBACK_URL must be a valid public https:// URL without credentials");
+    }
+    fallbackUrl = parsed.toString().replace(/\/+$/, "");
+  }
+  return {
+    captureEnabled,
+    dataDir,
+    fallbackUrl,
+    captureConcurrency: parseBoundedInt(env.SUBVOD_CAPTURE_CONCURRENCY, "SUBVOD_CAPTURE_CONCURRENCY", 4, 1, 16),
+    captureBudgetPerMin: parseBoundedInt(env.SUBVOD_CAPTURE_BUDGET_PER_MIN, "SUBVOD_CAPTURE_BUDGET_PER_MIN", 60, 1, 600),
+    slugCooldownSec: parseBoundedInt(env.SUBVOD_SLUG_COOLDOWN_SEC, "SUBVOD_SLUG_COOLDOWN_SEC", 60, 0, 3600),
+    queueMax: parseBoundedInt(env.SUBVOD_QUEUE_MAX, "SUBVOD_QUEUE_MAX", 100, 10, 1000),
+    reportDistinctSlugsPerHour: parseBoundedInt(
+      env.SUBVOD_REPORT_DISTINCT_SLUGS_PER_HOUR,
+      "SUBVOD_REPORT_DISTINCT_SLUGS_PER_HOUR",
+      120,
+      1,
+      1000
+    ),
+    lookupLimit: parseBoundedInt(env.SUBVOD_LOOKUP_LIMIT, "SUBVOD_LOOKUP_LIMIT", 120, 1, 1000),
+    reportLimit: parseBoundedInt(env.SUBVOD_REPORT_LIMIT, "SUBVOD_REPORT_LIMIT", 30, 1, 1000),
+    fallbackBudgetPerMin: parseBoundedInt(
+      env.SUBVOD_FALLBACK_BUDGET_PER_MIN,
+      "SUBVOD_FALLBACK_BUDGET_PER_MIN",
+      30,
+      1,
+      600
+    ),
+    maxEntries: parseBoundedInt(env.SUBVOD_MAX_ENTRIES, "SUBVOD_MAX_ENTRIES", 250_000, 100, 2_000_000),
+  };
+}
 
 export function loadConfig(env = process.env) {
   const logger = pino({
@@ -97,6 +223,8 @@ export function loadConfig(env = process.env) {
     throw new Error("APP_HMAC_SECRET is required unless ALLOW_UNAUTHENTICATED_OAUTH=true");
   }
 
+  const subvod = loadSubVodConfig(env);
+
   return {
     port,
     logger,
@@ -110,6 +238,7 @@ export function loadConfig(env = process.env) {
     hmacToleranceSeconds,
     metrics,
     fcm,
+    subvod,
   };
 }
 
@@ -128,15 +257,52 @@ export const KNOWN_ENDPOINTS = new Set([
   "POST /v1/fcm/subscribe",
   "POST /v1/fcm/unsubscribe",
   "GET /v1/fcm/stats",
+  "GET /v1/vod/:id",
+  "POST /v1/vod/report",
+  "GET /v1/vod/stats",
+  "POST /v1/vod/fallback",
   "GET /healthz",
   "POST /api/events/webhook",
   "POST /v1/events/webhook",
 ]);
 
+export function bucketEndpoint(method, originalUrl, { normalize = false } = {}) {
+  let pathname;
+  try {
+    pathname = new URL(originalUrl, "http://internal").pathname;
+  } catch {
+    return "OTHER / 404";
+  }
+  const candidatePath = normalize
+    ? pathname.replace(/\/$/, "").toLowerCase()
+    : pathname;
+  const upperMethod = String(method || "").toUpperCase();
+  const exact = `${upperMethod} ${candidatePath}`;
+  if (KNOWN_ENDPOINTS.has(exact)) return exact;
+  if (upperMethod === "GET" || upperMethod === "HEAD") {
+    const vodPath = pathname.replace(/\/$/, "").toLowerCase();
+    if (vodPath === "/v1/vod/stats") return "GET /v1/vod/stats";
+    if (/^\/v1\/vod\/[^/]+$/.test(vodPath)) return "GET /v1/vod/:id";
+  }
+  return "OTHER / 404";
+}
+
 const BLOCKED_PROBE_REGEX = /(\.env|\.git|\.php|\.bak|\.asp|\.jsp|graphql|wp-admin|phpmyadmin|\.\.)/i;
 
 function isCrashReportRequest(req) {
   return /^\/v1\/metrics\/crash\/?$/i.test(req.path);
+}
+
+function isSubVodReportRequest(req) {
+  return /^\/v1\/vod\/report\/?$/i.test(req.path);
+}
+
+function isSubVodLookupRequest(req) {
+  return (
+    (req.method === "GET" || req.method === "HEAD") &&
+    /^\/v1\/vod\/[^/]+\/?$/i.test(req.path) &&
+    !/^\/v1\/vod\/stats\/?$/i.test(req.path)
+  );
 }
 
 export function createApp(config, deps = {}) {
@@ -169,8 +335,7 @@ export function createApp(config, deps = {}) {
       // Browsers request this on every dashboard visit; counting it would
       // pollute the unmatched-path row with the owner's own traffic.
       if (req.method === "GET" && req.path === "/favicon.ico") return next();
-      const rawEndpoint = `${req.method} ${req.originalUrl.split("?")[0]}`;
-      const endpoint = KNOWN_ENDPOINTS.has(rawEndpoint) ? rawEndpoint : "OTHER / 404";
+      const endpoint = bucketEndpoint(req.method, req.originalUrl);
       res.on("finish", () => {
         try {
           metrics.countersEndpoint(endpoint, res.locals.metricsStatus ?? res.statusCode);
@@ -190,7 +355,7 @@ export function createApp(config, deps = {}) {
   });
   const httpLogger = pinoHttp({ logger: config.logger });
   app.use((req, res, next) => {
-    if (isCrashReportRequest(req)) return next();
+    if (isCrashReportRequest(req) || isSubVodReportRequest(req) || isSubVodLookupRequest(req)) return next();
     return httpLogger(req, res, next);
   });
   app.use(
@@ -222,6 +387,40 @@ export function createApp(config, deps = {}) {
     : (config.fcm?.pusherRelayEnabled && messaging
         ? createPusherRelay({ fcmStore, messaging, logger: config.logger, seenStreams })
         : null);
+  const subvodConfig = config.subvod || loadSubVodConfig({});
+  const subvodStore = deps.subvodStore || createSubVodStore({
+    dataDir: subvodConfig.dataDir,
+    maxEntries: subvodConfig.maxEntries,
+    logger: config.logger,
+  });
+  const subvodMint = deps.subvodMint || createSubVodMintClient({
+    fetchFn: upstreamFetch,
+    logger: config.logger,
+  });
+  const subvodFallback = deps.subvodFallback !== undefined
+    ? deps.subvodFallback
+    : createSubVodFallback({
+        baseUrl: subvodConfig.fallbackUrl,
+        fetchFn: upstreamFetch,
+        budgetPerMin: subvodConfig.fallbackBudgetPerMin,
+        logger: config.logger,
+      });
+  const willEnablePoller = deps.liveStreamPoller !== undefined
+    ? Boolean(deps.liveStreamPoller)
+    : Boolean(messaging && config.kickClientId && config.kickClientSecret);
+  const subvodCapture = deps.subvodCapture || createSubVodCapture({
+    config: subvodConfig,
+    store: subvodStore,
+    mintClient: subvodMint,
+    fallback: subvodFallback,
+    fcmStore,
+    pollerEnabled: willEnablePoller,
+    logger: config.logger,
+  });
+  const onLiveStream = (event) => {
+    subvodCapture.enqueue(event);
+  };
+
   const liveStreamPoller = deps.liveStreamPoller !== undefined
     ? deps.liveStreamPoller
     : (messaging && config.kickClientId && config.kickClientSecret
@@ -232,6 +431,7 @@ export function createApp(config, deps = {}) {
             fetchFn: upstreamFetch,
             logger: config.logger,
             seenStreams,
+            onLiveStream,
           })
         : null);
   const kickWebhookHandler = deps.kickWebhookHandler || createKickWebhookHandler({
@@ -241,6 +441,7 @@ export function createApp(config, deps = {}) {
     logger: config.logger,
     fetchFn: upstreamFetch,
     kickApiBaseUrl: config.kickApiBaseUrl || "https://api.kick.com",
+    onLiveStream,
   });
 
   app.locals.metrics = metrics;
@@ -249,6 +450,7 @@ export function createApp(config, deps = {}) {
   app.locals.liveStreamPoller = liveStreamPoller;
   app.locals.seenStreams = seenStreams;
   app.locals.kickWebhookHandler = kickWebhookHandler;
+  app.locals.subvod = subvodCapture;
 
   if (fcmStore) {
     backfillStoredSubscriptions(fcmStore, pusherRelay, {
@@ -282,7 +484,7 @@ export function createApp(config, deps = {}) {
         return res.status(error.status === 429 ? 429 : 503).json({ code: "crash_report_unavailable" });
       }
     });
-    app.get("/v1/metrics/stats", requireAdminToken(config.metrics), statsHandler(metrics, fcmStore, pusherRelay, liveStreamPoller, crashReports, kickWebhookHandler));
+    app.get("/v1/metrics/stats", requireAdminToken(config.metrics), statsHandler(metrics, fcmStore, pusherRelay, liveStreamPoller, crashReports, kickWebhookHandler, subvodCapture));
     app.post("/v1/metrics/crash/dismiss", createLimiter(10), requireAdminToken(config.metrics), (req, res) => {
       const signatures = Array.isArray(req.body?.signatures)
         ? req.body.signatures
@@ -321,6 +523,57 @@ export function createApp(config, deps = {}) {
     app.get("/v1/fcm/stats", requireAdminToken(config.metrics), fcmStatsHandler(fcmStore));
   }
 
+  // Sub-only VOD routes (stats registered unconditionally before :id so unset adminToken returns 404, not :id)
+  app.get(
+    "/v1/vod/stats",
+    config.metrics?.adminToken
+      ? requireAdminToken(config.metrics)
+      : (_req, res) => res.status(404).json({ code: "not_found", message: "Not found" }),
+    (_req, res) => res.status(200).json(subvodCapture.stats())
+  );
+  app.get(
+    "/v1/vod/:id",
+    ...(requireHmac ? [requireHmac] : []),
+    createLimiter(subvodConfig.lookupLimit),
+    asyncHandler(async (req, res) => {
+      const result = await subvodCapture.lookup(req.params.id);
+      if (result.status === 200 && Number.isFinite(result.cacheMaxAge)) {
+        res.set("Cache-Control", `private, max-age=${Math.max(0, result.cacheMaxAge)}`);
+      }
+      return res.status(result.status).json(result.body);
+    })
+  );
+  registerPost("/v1/vod/report", createLimiter(subvodConfig.reportLimit), (req, res) => {
+    if (!subvodCapture.isCaptureEnabled()) {
+      return res.status(404).json({ code: "capture_disabled" });
+    }
+    const parsed = subvodReportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ code: "invalid_report" });
+    }
+    subvodCapture.enqueue({
+      slug: parsed.data.slug,
+      ulid: parsed.data.livestream_id ?? null,
+      source: "client",
+    });
+    return res.status(202).json({ accepted: true });
+  });
+  if (config.metrics?.adminToken) {
+    app.post(
+      "/v1/vod/fallback",
+      createLimiter(10),
+      requireAdminToken(config.metrics),
+      (req, res) => {
+        const parsed = subvodFallbackToggleSchema.safeParse(req.body);
+        if (!parsed.success) {
+          return res.status(400).json({ code: "invalid_request" });
+        }
+        const enabled = subvodCapture.setFallbackEnabled(parsed.data.enabled);
+        return res.status(200).json({ enabled });
+      }
+    );
+  }
+
   app.post("/api/events/webhook", kickWebhookHandler);
   app.post("/v1/events/webhook", kickWebhookHandler);
 
@@ -341,6 +594,10 @@ export function createApp(config, deps = {}) {
     }
     if (isCrashReportRequest(req)) {
       config.logger.error({ code: "crash_request_failed" }, "Crash request failed");
+    } else if (isSubVodReportRequest(req)) {
+      config.logger.error({ code: "subvod_report_failed" }, "SubVod report request failed");
+    } else if (isSubVodLookupRequest(req)) {
+      config.logger.error({ code: "subvod_lookup_failed" }, "SubVod lookup request failed");
     } else {
       (req.log || config.logger).error({ err: { message: err.message, code: err.code, status: err.status } }, "unhandled error");
     }
@@ -377,6 +634,26 @@ const fcmUnsubscribeSchema = z.object({
 
 const introspectSchema = z.object({
   token: z.string().min(1),
+});
+
+const subvodReportSchema = z.object({
+  slug: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .transform((s) => s.toLowerCase())
+    .pipe(z.string().regex(SLUG_REGEX)),
+  livestream_id: z
+    .string()
+    .trim()
+    .transform((s) => s.toLowerCase())
+    .pipe(z.string().regex(UUID_V7_REGEX))
+    .optional(),
+});
+
+const subvodFallbackToggleSchema = z.object({
+  enabled: z.boolean(),
 });
 
 const pingSchema = z.object({
@@ -457,9 +734,7 @@ function createHmacMiddleware(config, metrics = null) {
 
     const reject = () => {
       try {
-        const path = new URL(req.originalUrl, "http://internal").pathname.replace(/\/$/, "").toLowerCase();
-        const endpoint = `${req.method} ${path}`;
-        metrics?.countersHmacRejected(KNOWN_ENDPOINTS.has(endpoint) ? endpoint : "OTHER / 404");
+        metrics?.countersHmacRejected(bucketEndpoint(req.method, req.originalUrl, { normalize: true }));
       } catch {
         // Counters are best-effort.
       }
@@ -648,7 +923,7 @@ async function readJson(response) {
   }
 }
 
-async function postKickForm(config, upstreamFetch, url, payload) {
+async function postKickForm(config, upstreamFetch, url, payload, extraHeaders = {}) {
   const response = await fetchWithTimeout(
     upstreamFetch,
     url,
@@ -657,6 +932,7 @@ async function postKickForm(config, upstreamFetch, url, payload) {
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         Accept: "application/json",
+        ...extraHeaders,
       },
       body: toForm(payload),
     },
@@ -786,18 +1062,38 @@ function refreshHandler(config, upstreamFetch, metrics) {
   };
 }
 
+// RFC 6749 §2.3.1: application/x-www-form-urlencoded encoding before Basic Base64.
+function encodeOAuthBasicCredential(value) {
+  return encodeURIComponent(value)
+    .replace(/%20/g, "+")
+    .replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 function revokeHandler(config, upstreamFetch) {
+  // Kick's live /oauth/revoke enforces HTTP Basic Auth (401 invalid_client + www-authenticate: Basic
+  // on form-body credentials) with form-urlencoded token/token_type_hint.
+  const basicAuthHeader = `Basic ${Buffer.from(
+    `${encodeOAuthBasicCredential(config.kickClientId)}:${encodeOAuthBasicCredential(config.kickClientSecret)}`,
+    "utf8"
+  ).toString("base64")}`;
+
   return async (req, res) => {
     const parsed = revokeSchema.safeParse(req.body);
     if (!parsed.success) return validationError(res, parsed);
 
     try {
-      await postKickForm(config, upstreamFetch, KICK_REVOKE_URL, {
-        token: parsed.data.token,
-        token_type_hint: parsed.data.tokenTypeHint,
-        client_id: config.kickClientId,
-        client_secret: config.kickClientSecret,
-      });
+      await postKickForm(
+        config,
+        upstreamFetch,
+        KICK_REVOKE_URL,
+        {
+          token: parsed.data.token,
+          token_type_hint: parsed.data.tokenTypeHint,
+        },
+        {
+          Authorization: basicAuthHeader,
+        }
+      );
 
       return res.status(200).json({ revoked: true });
     } catch (error) {
@@ -1042,6 +1338,7 @@ export function createKickWebhookHandler({
   fetchFn = globalThis.fetch,
   kickApiBaseUrl = "https://api.kick.com",
   seenWebhookMessages = new Map(),
+  onLiveStream,
 } = {}) {
   const status = { lastReceivedAt: null, lastErrorAt: null, lastErrorCode: null, verifiedEvents: 0, errors: 0 };
   function recordError(code) {
@@ -1129,6 +1426,7 @@ export function createKickWebhookHandler({
         messaging,
         seenStreams,
         logger,
+        onLiveStream,
       });
       if (
         result?.delivery &&
@@ -1275,6 +1573,9 @@ export function startServer(env = process.env, deps = {}) {
     try {
       app.locals.fcmStore?.close?.();
     } catch {}
+    try {
+      app.locals.subvod?.close?.();
+    } catch {}
     process.off("SIGTERM", onSigTerm);
     process.off("SIGINT", onSigInt);
     server.close();
@@ -1377,7 +1678,7 @@ function pingHandler(metrics, lookupCountry) {
   };
 }
 
-function statsHandler(metrics, fcmStore, pusherRelay, liveStreamPoller, crashReports, kickWebhookHandler) {
+function statsHandler(metrics, fcmStore, pusherRelay, liveStreamPoller, crashReports, kickWebhookHandler, subvodCapture = null) {
   return asyncHandler(async (req, res) => {
     const daysParam = req.query.days;
     const days = typeof daysParam === "string" && /^\d{1,3}$/.test(daysParam) ? Number(daysParam) : 60;
@@ -1407,6 +1708,9 @@ function statsHandler(metrics, fcmStore, pusherRelay, liveStreamPoller, crashRep
     } catch {
       payload.crashReports = [];
       payload.crashReportsUnavailable = true;
+    }
+    if (subvodCapture) {
+      payload.subvod = subvodCapture.stats();
     }
     return res.status(200).json(payload);
   });

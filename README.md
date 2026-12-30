@@ -18,6 +18,10 @@ Minimal OAuth proxy for Kick token operations.
 - `POST /v1/fcm/unsubscribe` (removes a device token)
 - `GET /v1/fcm/stats` (requires `METRICS_ADMIN_TOKEN`)
 - `POST /v1/events/webhook` and `POST /api/events/webhook` (Kick webhook receiver)
+- `GET /v1/vod/:id` (HMAC-signed sub-only VOD master URL lookup)
+- `POST /v1/vod/report` (HMAC-signed opt-in live broadcast capture report)
+- `GET /v1/vod/stats` (requires `METRICS_ADMIN_TOKEN`)
+- `POST /v1/vod/fallback` (toggles server-side fallback; requires `METRICS_ADMIN_TOKEN`)
 
 ## Setup
 1. Copy `.env.example` to `.env` and fill values.
@@ -47,6 +51,10 @@ Minimal OAuth proxy for Kick token operations.
     `FCM_PUSHER_RELAY_ENABLED=true` additionally relays Kick Pusher events directly.
   - The app re-syncs its subscriptions through `POST /v1/fcm/subscribe` whenever its
     per-channel notification settings change.
+- Sub-only VOD capture & lookup (`/v1/vod/:id`, `/v1/vod/report`, `/v1/vod/stats`, `/v1/vod/fallback`):
+  - `SUBVOD_CAPTURE_ENABLED` defaults to `false`; set `true` to capture live stream DVR URLs into daily NDJSON files under `SUBVOD_DATA_DIR` (default `./data/subvod`, 31-day retention).
+  - `SUBVOD_FALLBACK_URL` defaults to empty (disabled); optionally point to an HTTPS fallback service (`https://rid.feeltheheat.tech`) for server-side miss fallback with budget, validation, negative cache, and circuit breaker.
+  - Rate/budget knobs: `SUBVOD_CAPTURE_CONCURRENCY` (`4`), `SUBVOD_CAPTURE_BUDGET_PER_MIN` (`60`), `SUBVOD_SLUG_COOLDOWN_SEC` (`60`), `SUBVOD_QUEUE_MAX` (`100`), `SUBVOD_REPORT_DISTINCT_SLUGS_PER_HOUR` (`120`), `SUBVOD_LOOKUP_LIMIT` (`120`), `SUBVOD_REPORT_LIMIT` (`30`), `SUBVOD_FALLBACK_BUDGET_PER_MIN` (`30`), `SUBVOD_MAX_ENTRIES` (`250000`).
 - `METRICS_MAX_DEVICES_PER_MONTH` defaults to `100000` and bounds anonymous
   metrics storage for the active month.
 - `METRICS_RETENTION_MONTHS` defaults to `3` (stats can chart up to 90 days).
@@ -112,8 +120,8 @@ hostname, with no crash-route exclusion. Before activating crash uploads in prod
 the following inside the existing `kickauth.tiborlaszlo.ovh` site block:
 
 ```caddyfile
-@crashReports path_regexp crashReports (?i)^/v1/metrics/crash/?$
-skip_log @crashReports
+@privacyRoutes path_regexp privacyRoutes (?i)^(?:/v1/metrics/crash|/v1/vod/(?:report|[^/]+))/?$
+skip_log @privacyRoutes
 ```
 
 The deployed Caddy uses the older directive name `skip_log`; Caddy 2.8+ calls it `log_skip`.

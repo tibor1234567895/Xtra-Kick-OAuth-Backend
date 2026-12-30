@@ -1632,6 +1632,44 @@
               </div>
             </div>
           </div>
+
+          ${d.subvod ? `
+          <div class="panel" style="margin-top:16px;">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Sub-Only VOD Capture &amp; Lookup</h2>
+                <div class="panel-sub">Live DVR capture store (31-day rolling NDJSON) and optional server-side fallback</div>
+              </div>
+              <span class="pill ${d.subvod.captureEnabled ? (d.subvod.outbound?.pausedUntil ? 'warn' : 'ok') : ''}">
+                ${d.subvod.captureEnabled ? (d.subvod.outbound?.pausedUntil ? 'Outbound Paused' : 'Capture Active') : 'Capture Off'}
+              </span>
+            </div>
+            <div class="panel-body">
+              <div class="kpi-grid" style="margin-bottom:0;">
+                <div class="kpi-card">
+                  <div class="kpi-label">Stored VOD URLs</div>
+                  <div class="kpi-val">${fmt(d.subvod.store?.entries || 0)}</div>
+                  <div class="kpi-foot">${fmt(d.subvod.store?.files || 0)} daily file(s)</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Live Captures</div>
+                  <div class="kpi-val">${fmt(d.subvod.captures?.ok || 0)}</div>
+                  <div class="kpi-foot">webhook ${fmt(d.subvod.captures?.bySource?.webhook || 0)} · poller ${fmt(d.subvod.captures?.bySource?.poller || 0)} · client ${fmt(d.subvod.captures?.bySource?.client || 0)}</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Fallback (${d.subvod.fallback?.enabled ? 'ON' : 'OFF'})</div>
+                  <div class="kpi-val">${fmt(d.subvod.fallback?.counters?.hit || 0)} hits</div>
+                  <div class="kpi-foot">miss ${fmt(d.subvod.fallback?.counters?.miss || 0)} · breaker ${escapeHtml(d.subvod.fallback?.breakerState || 'n/a')}</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Capture Budget &amp; Queue</div>
+                  <div class="kpi-val">${fmt(d.subvod.budget?.available || 0)} / ${fmt(d.subvod.budget?.capacity || 0)}</div>
+                  <div class="kpi-foot">queue ${fmt(d.subvod.queue?.depth || 0)} · in-flight ${fmt(d.subvod.queue?.inFlight || 0)}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+          ` : ''}
         `;
       }
 
